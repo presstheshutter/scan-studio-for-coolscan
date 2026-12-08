@@ -63,6 +63,7 @@ python main.py
 
 - **Windows 간편 실행:** `run_scan_studio.bat`
 - **단일 실행 파일(`.exe`) 빌드:** `build_exe.bat` (PyInstaller 기반 경량 빌드 → `dist\ScanStudioForCoolscan_v1.0.0.exe`, PE 버전 정보 자동 삽입)
+- **인터랙티브 사용자 매뉴얼:** [USER_MANUAL.html](USER_MANUAL.html) (브라우저에서 바로 여는 오프라인 UI·Y보정·IR·Tab 2 가이드)
 - **변경 이력:** 버전별 업데이트 내역은 [ChangeLog.txt](ChangeLog.txt)를 참고하세요.
 
 ---
@@ -81,6 +82,7 @@ scan-studio-for-coolscan/
 ├── LICENSE                      # GNU General Public License v3.0 (GPL-3.0-or-later)
 ├── NOTICE                       # 프로젝트 저작권 및 독립 프로젝트 고지
 ├── THIRD_PARTY_LICENSES.md      # 서드파티 오픈소스 라이선스 고지
+├── USER_MANUAL.html             # 처음 사용자를 위한 오프라인 인터랙티브 HTML 사용자 매뉴얼
 ├── ChangeLog.txt                # 버전별 변경 이력
 ├── coolscan/
 │   ├── __init__.py              # 공개 API 내보내기
