@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Scan Studio for coolscan (V ED / 4000 ED) native Windows transport and scanning engine."""
+
+__version__ = "1.0.0"
+
 from .processing import (
     RenderParams,
     append_scan_debug_log,
@@ -34,6 +37,7 @@ from .transport import (
 from .usb_transport import UsbDeviceSummary, UsbScanTransport, UsbTransportError
 
 __all__ = [
+    "__version__",
     "SenseInfo",
     "decode_sense",
     "DeviceSummary",

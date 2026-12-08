@@ -1,0 +1,114 @@
+name: Release Windows EXE
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Read and validate version
+        run: |
+          $ver = (python -c "import coolscan; print(coolscan.__version__)").Trim()
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            if ($env:GITHUB_REF_NAME -ne "v$ver") {
+              throw "Tag '$($env:GITHUB_REF_NAME)' does not match coolscan.__version__ 'v$ver'."
+            }
+          }
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Generate Windows PE version info
+        run: python build_version_info.py --output build/version_info.txt
+
+      - name: Build Windows onefile EXE
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --onefile `
+            --name "ScanStudioForCoolscan_v$($env:APP_VERSION)" `
+            --version-file "build/version_info.txt" `
+            --add-data "LICENSE;." `
+            --add-data "NOTICE;." `
+            --add-data "THIRD_PARTY_LICENSES.md;." `
+            --hidden-import coolscan.usb_transport `
+            --hidden-import coolscan.scsi_transport `
+            --exclude-module matplotlib --exclude-module scipy --exclude-module pandas `
+            --exclude-module sklearn --exclude-module IPython --exclude-module jupyter `
+            --exclude-module tkinter --exclude-module _tkinter --exclude-module sympy `
+            --exclude-module trimesh --exclude-module onnxruntime --exclude-module fitz `
+            --exclude-module pymupdf --exclude-module build123d --exclude-module OCP `
+            --exclude-module openpyxl --exclude-module networkx --exclude-module pytest `
+            --exclude-module PySide6 --exclude-module PySide2 --exclude-module PyQt6 `
+            main.py
+
+      - name: Verify PE version metadata and compute SHA-256
+        run: |
+          $exe = "dist/ScanStudioForCoolscan_v$($env:APP_VERSION).exe"
+          if (-not (Test-Path $exe)) { throw "Missing EXE: $exe" }
+          $vi = (Get-Item $exe).VersionInfo
+          Write-Host ($vi | Format-List FileVersion, ProductVersion, ProductName, FileDescription, OriginalFilename, LegalCopyright | Out-String)
+          if (-not $vi.ProductVersion.StartsWith($env:APP_VERSION)) {
+            throw "ProductVersion mismatch: $($vi.ProductVersion)"
+          }
+          if ($vi.ProductName -ne 'Scan Studio for coolscan') {
+            throw "ProductName mismatch: $($vi.ProductName)"
+          }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  ScanStudioForCoolscan_v$($env:APP_VERSION).exe" | Out-File -FilePath "$exe.sha256" -Encoding ascii
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScanStudioForCoolscan_v${{ env.APP_VERSION }}_win64
+          path: |
+            dist/ScanStudioForCoolscan_v*.exe
+            dist/ScanStudioForCoolscan_v*.exe.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = $env:APP_VERSION
+          $exe = "dist/ScanStudioForCoolscan_v$ver.exe"
+          $sha = "$exe.sha256"
+          @"
+          ## Scan Studio for coolscan v$ver (Windows x64 Standalone)
+
+          Python 설치 없이 바로 실행할 수 있는 단일 실행 파일(\`--onefile\`) 배포본입니다.
+
+          ### 지원 스캐너 (실기 검증 완료)
+          - **Coolscan V ED** (\`LS-50\`, USB)
+          - **Coolscan 4000 ED** (\`LS-4000\`, FireWire / IEEE 1394)
+          - **SA-21** 35mm 자동 필름 스트립 어댑터
+
+          ### 실행 안내
+          - 다운로드 파일: \`ScanStudioForCoolscan_v$ver.exe\`
+          - 무결성 검증용 해시: \`ScanStudioForCoolscan_v$ver.exe.sha256\`
+          - Windows SmartScreen 경고가 표시되는 경우 **추가 정보 → 실행**을 클릭해 주세요.
+
+          ### 라이선스 및 고지
+          - GNU General Public License v3.0 or later (\`GPL-3.0-or-later\`)
+          - 독립 오픈소스 프로젝트이며 어떠한 스캐너 제조사와도 제휴·보증 관계가 없습니다.
+          "@ | Out-File -FilePath "build/release_notes.md" -Encoding utf8
+          gh release create "v$ver" $exe $sha --title "Scan Studio for coolscan v$ver" --notes-file "build/release_notes.md"

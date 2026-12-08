@@ -43,7 +43,18 @@
 
 ---
 
-## 설치, 실행 및 빌드
+## Windows 실행 파일 다운로드 (Python 설치 불필요)
+
+Python이나 개발 환경을 설치하지 않은 경우에도 **GitHub Releases**에서 단일 실행 파일(`.exe`)을 받아 바로 실행할 수 있습니다.
+
+- **다운로드:** [GitHub Releases 최신 버전](https://github.com/presstheshutter/scan-studio-for-coolscan/releases/latest) → `ScanStudioForCoolscan_v1.0.0.exe`
+- **파일 버전 확인:** 실행 파일 우클릭 → **속성 → 자세히** 탭에서 제품 버전(`1.0.0.0`) 및 저작권 정보를 확인할 수 있습니다.
+- **무결성 검증:** 함께 제공되는 `.sha256` 파일로 파일 해시를 대조할 수 있습니다.
+- **SmartScreen 안내:** 처음 실행 시 Windows 보호 경고가 표시되면 **추가 정보 → 실행**을 선택하세요.
+
+---
+
+## 설치, 실행 및 빌드 (소스 실행)
 
 ```bash
 pip install -r requirements.txt
@@ -51,7 +62,7 @@ python main.py
 ```
 
 - **Windows 간편 실행:** `run_scan_studio.bat`
-- **단일 실행 파일(`.exe`) 빌드:** `build_exe.bat` (PyInstaller 기반 경량 빌드 → `dist\ScanStudioForCoolscan.exe`)
+- **단일 실행 파일(`.exe`) 빌드:** `build_exe.bat` (PyInstaller 기반 경량 빌드 → `dist\ScanStudioForCoolscan_v1.0.0.exe`, PE 버전 정보 자동 삽입)
 - **변경 이력:** 버전별 업데이트 내역은 [ChangeLog.txt](ChangeLog.txt)를 참고하세요.
 
 ---
@@ -60,9 +71,12 @@ python main.py
 
 ```text
 scan-studio-for-coolscan/
+├── .github/workflows/
+│   └── release.yml              # 태그(v*) 푸시 시 Windows EXE 자동 빌드·릴리즈 워크플로우
 ├── main.py                      # 애플리케이션 진입점 (PyQt5)
 ├── run_scan_studio.bat          # Windows 간편 실행 스크립트
 ├── build_exe.bat                # PyInstaller 단일 실행 파일 빌드 스크립트
+├── build_version_info.py        # Windows PE 버전 메타데이터(VSVersionInfo) 생성기
 ├── requirements.txt             # Python 의존성 패키지 목록 (PyQt5, numpy, opencv-python, Pillow)
 ├── LICENSE                      # GNU General Public License v3.0 (GPL-3.0-or-later)
 ├── NOTICE                       # 프로젝트 저작권 및 독립 프로젝트 고지

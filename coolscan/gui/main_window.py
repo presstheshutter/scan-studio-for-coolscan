@@ -46,6 +46,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from .. import __version__
 from ..processing import (
     RenderParams,
     _is_positive_film,
@@ -884,7 +885,7 @@ class CoolscanMainWindow(QMainWindow):
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("Scan Studio for coolscan (V ED · 4000 ED · SA-21)")
+        self.setWindowTitle(f"Scan Studio for coolscan v{__version__} (V ED · 4000 ED · SA-21)")
         self.resize(1340, 840)
         self.setStyleSheet(DARK_STYLESHEET)
 
@@ -3093,8 +3094,8 @@ class CoolscanMainWindow(QMainWindow):
             "border-radius: 6px; padding: 12px; color: #e6ebf2; font-size: 12px; }"
         )
         browser.setHtml(
-            """
-            <h2 style="margin-top:0; color:#93c5fd;">Scan Studio for coolscan <span style="font-size:13px; color:#9ca7b8;">v1.0.0</span></h2>
+            f"""
+            <h2 style="margin-top:0; color:#93c5fd;">Scan Studio for coolscan <span style="font-size:13px; color:#9ca7b8;">v{__version__}</span></h2>
             <p><b>Supported Verified Scanners:</b><br>
             • Coolscan V ED (LS-50 · USB)<br>
             • Coolscan 4000 ED (LS-4000 · FireWire)<br>

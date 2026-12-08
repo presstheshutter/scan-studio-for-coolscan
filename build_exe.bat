@@ -19,7 +19,23 @@ if "%PYTHON_CMD%"=="" (
     exit /b 1
 )
 
-%PYTHON_CMD% -m PyInstaller --noconfirm --clean --windowed --onefile --name "ScanStudioForCoolscan" ^
+for /f "usebackq delims=" %%v in (`%PYTHON_CMD% -c "import coolscan; print(coolscan.__version__)"`) do set "APP_VERSION=%%v"
+if "%APP_VERSION%"=="" (
+    echo [오류] coolscan.__version__ 을 읽지 못했습니다.
+    pause
+    exit /b 1
+)
+
+%PYTHON_CMD% build_version_info.py --output build\version_info.txt
+if errorlevel 1 (
+    echo [오류] 버전 정보 파일 생성에 실패했습니다.
+    pause
+    exit /b 1
+)
+
+%PYTHON_CMD% -m PyInstaller --noconfirm --clean --windowed --onefile ^
+  --name "ScanStudioForCoolscan_v%APP_VERSION%" ^
+  --version-file "build\version_info.txt" ^
   --add-data "LICENSE;." ^
   --add-data "NOTICE;." ^
   --add-data "THIRD_PARTY_LICENSES.md;." ^
@@ -52,5 +68,5 @@ if errorlevel 1 (
     exit /b 1
 )
 echo.
-echo 빌드 완료: dist\ScanStudioForCoolscan.exe
+echo 빌드 완료: dist\ScanStudioForCoolscan_v%APP_VERSION%.exe
 pause
