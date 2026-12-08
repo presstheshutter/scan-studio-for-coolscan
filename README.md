@@ -1,0 +1,101 @@
+# Scan Studio for coolscan
+
+실기기 검증을 마친 **Coolscan V ED (LS-50 · USB)** 및 **Coolscan 4000 ED (LS-4000 · FireWire)** 필름 스캐너와 **SA-21** 35mm 자동 필름 스트립 어댑터를 직접 제어하기 위해 Python(PyQt5)으로 제작한 독립 오픈소스 스캔·현상 워크플로우 애플리케이션입니다.
+
+레거시 드라이버 의존성 없이 SANE `coolscan3` 프로토콜 참조를 바탕으로 Windows 네이티브 `usbscan.sys` / `scsiscan.sys`를 통해 표준 SCSI CDB 및 스캐너 제어 커맨드를 직접 전송합니다.
+
+---
+
+## 주요 기능
+
+- **통스트립 연속 프리뷰 (97 DPI 고속 스캔):**
+  - SA-21에 필름 삽입 시 자동 감지(TUR 폴링) 후 6컷 전체 파노라마를 한 번에 연속 스캔(`scan_kind=0x02`)합니다. (`LS-50` 전용 97 DPI 패딩 디코더 및 슬롯별 순차 프리뷰 자동 폴백 지원)
+  - 스트립 캔버스 확대/축소율 표시, 컷 추가/삭제 및 단일 패스 최대 길이(`37.84 mm`) 가드를 제공합니다.
+- **단일 패스 고해상도 스캔 (최대 4000 DPI · 14-bit):**
+  - `400 / 500 / 666 / 800 / 1000 / 1333 / 2000 / 4000 DPI` 하드웨어 네이티브 해상도와 최대 원샷 스캔 영역(`5959 × 3946 px` / `37.84 × 25.06 mm`)을 타일 스티칭 없이 단일 패스로 스캔합니다.
+  - 멀티라인 청크 `READ(0x28)` 전송 및 안전한 I/O 취소(`IOCTL_CANCEL_IO` / `CancelIoEx`)를 지원합니다.
+- **SA-21 슬롯 경계 안전 제어 및 Y 오프셋 보정:**
+  - `SET BOUNDARY (0x2A/0x88)` 6슬롯 구조(`6000 MUD` 단위)와 1컷 최대 높이(`5959 MUD`)를 준수하고, `LS-50` 경계 테이블 원점 정렬 및 `0x02/04/02` 초기화·배출 자동 복구를 제공합니다.
+  - **토글형 자동 Y 오프셋 보정 (`프리뷰 시 자동 Y보정`):** 저해상도 프로브 교차상관으로 스트립 Y 오프셋(mm)을 자동 측정·적용합니다.
+  - **수동 미세조정 & 빠른 프레임 프리뷰(미저장):** 모델별 `Y보정(mm)` UI 설정과 400 DPI 1패스 미저장 구도 확인 프리뷰(`선택 프레임 빠른 프리뷰`)를 지원합니다.
+- **하드웨어 오토포커스(AF) · 자동 노출(AE) · 멀티샘플링:**
+  - 프레임 중심 좌표 기반 광학 오토포커스(`0xE0/0xA0` + `0xC1`)와 중앙 30% 영역 측광 기반 RGB 채널별 자동 노출(`scan_kind=0x40`)을 지원합니다.
+  - **Coolscan 4000 ED (`LS-4000`)**에서 `1x / 2x / 4x / 8x / 16x` 반복 스캔 평균화(멀티샘플링)로 암부 노이즈를 저감합니다.
+- **IR v3 적외선 먼지·스크래치 자동 복원:**
+  - 컬러 필름 스캔 시 적외선 채널(Window ID 9)을 동시 수신하며, 다중 각도 방향성 릿지(Directional Ridge) 검출 + 이중 경로 히스테리시스 + C-41 크로스토크 보정 + `64×64` 서브타일 Telea 인페인팅 및 국소 상관 그레인 합성으로 먼지와 미세·장거리 스크래치를 자동 복원합니다(은염 흑백 필름 자동 우회).
+  - 민감도 무관 IR 분석 캐시와 `진단용 Raw RGB+IR 16-bit 덤프(raw_ir_dump)` 옵션을 제공합니다.
+- **실시간 필름 현상(Tab 2) 및 백그라운드 일괄 저장:**
+  - 컬러 네거티브(C-41), 흑백 네거티브(B&W), 슬라이드(Positive) 현상과 노출·대비·암/명부 클립·색온도·틴트·채도·선명도·회전/좌우반전·실시간 히스토그램을 지원합니다.
+  - 비동기 `1400px` 프리뷰 워커(`결과 / 원본 네거티브 / IR 먼지 마스크`, 100% 등배, 원본 비교, 원본 픽셀 좌표 표시)로 UI 멈춤 없이 보정 결과를 확인할 수 있습니다.
+  - 스캔과 분리된 FIFO 백그라운드 저장 워커(`ExportWorker`)로 `16-bit TIFF` / `고화질 JPEG(화질 1~100%)`을 즉시 저장하며, **스캔 완료 시 실제 성공 스캔 장수만큼 파일명 시작 번호(Sequential No)를 자동 증가·저장**합니다(중단/부분 실패 시 성공 컷만 반영, 덮어쓰기 방지 지원).
+- **시뮬레이션 모드 내장:**
+  - 실기기나 필름이 연결되지 않은 환경에서도 스트립 프리뷰, Y 오프셋 보정, 멀티샘플링, 현상 및 일괄 저장 파이프라인을 테스트할 수 있는 가상 스캐너 모드를 제공합니다.
+
+---
+
+## 지원 기기 및 어댑터 (실기 검증 대상)
+
+- **검증된 스캐너 모델:**
+  - **Coolscan V ED** (`LS-50`, USB)
+  - **Coolscan 4000 ED** (`LS-4000`, FireWire / IEEE 1394)
+- **인터페이스:** FireWire / IEEE 1394 (`scsiscan.sys` SBP-2 Raw SCSI) 및 USB (`usbscan.sys` 벌크/패킷 Raw SCSI)
+- **필름 어댑터:** **SA-21** (35mm 스트립 자동 급지, 2~6컷)
+
+---
+
+## 설치, 실행 및 빌드
+
+```bash
+pip install -r requirements.txt
+python main.py
+```
+
+- **Windows 간편 실행:** `run_scan_studio.bat`
+- **단일 실행 파일(`.exe`) 빌드:** `build_exe.bat` (PyInstaller 기반 경량 빌드 → `dist\ScanStudioForCoolscan.exe`)
+- **변경 이력:** 버전별 업데이트 내역은 [ChangeLog.txt](ChangeLog.txt)를 참고하세요.
+
+---
+
+## 프로젝트 구조
+
+```text
+scan-studio-for-coolscan/
+├── main.py                      # 애플리케이션 진입점 (PyQt5)
+├── run_scan_studio.bat          # Windows 간편 실행 스크립트
+├── build_exe.bat                # PyInstaller 단일 실행 파일 빌드 스크립트
+├── requirements.txt             # Python 의존성 패키지 목록 (PyQt5, numpy, opencv-python, Pillow)
+├── LICENSE                      # GNU General Public License v3.0 (GPL-3.0-or-later)
+├── NOTICE                       # 프로젝트 저작권 및 독립 프로젝트 고지
+├── THIRD_PARTY_LICENSES.md      # 서드파티 오픈소스 라이선스 고지
+├── ChangeLog.txt                # 버전별 변경 이력
+├── coolscan/
+│   ├── __init__.py              # 공개 API 내보내기
+│   ├── scanner.py               # CoolscanScanner 고수준 SCSI/Vendor 제어, Y 보정 및 스캔 엔진
+│   ├── transport.py             # 전송 계층 추상화 및 자동 기기 탐색
+│   ├── scsi_transport.py        # Windows scsiscan.sys FireWire/SBP-2 SCSI CDB 전송 구현
+│   ├── usb_transport.py         # Windows usbscan.sys USB 벌크/패킷 전송 및 512B 패딩 처리
+│   ├── sense_codes.py           # SCSI Sense Key / ASC / ASCQ 디코더
+│   ├── processing.py            # 필름 현상, IR v3 방향성 릿지 먼지/스크래치 복원 및 Raw IR 덤프
+│   ├── simulator.py             # 실기기 없는 환경용 스캐너 시뮬레이터
+│   └── gui/
+│       ├── __init__.py          # GUI 패키지 초기화
+│       ├── main_window.py       # PyQt5 메인 GUI, 비동기 프리뷰/저장 워커 및 일괄 스캔 큐
+│       ├── strip_canvas.py      # 통스트립 파노라마 캔버스 및 프레임 영역 편집기
+│       └── histogram_widget.py  # 실시간 히스토그램 위젯
+└── logs/
+    └── scan_debug.log           # SET WINDOW / SCAN / 모터 좌표 / IR 진단 텔레메트리 로그
+```
+
+---
+
+## 저작권 및 라이선스 (License & Copyright)
+
+- Copyright (C) 2026 **presstheshutter**
+- 본 프로젝트는 **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** 라이선스 하에 배포됩니다.
+- 상세 라이선스 전문과 고지 내용은 [LICENSE](LICENSE), [NOTICE](NOTICE), [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)를 참고하세요.
+
+---
+
+## 상표권 및 비공식 프로젝트 고지 (Disclaimer)
+
+본 소프트웨어는 독립적으로 개발된 오픈소스 프로젝트이며, 어떠한 스캐너 제조사와도 제휴, 후원 또는 보증 관계가 없습니다. 본 문서 및 소프트웨어에 언급된 제품명 및 모델명(`Coolscan V ED`, `LS-50`, `Coolscan 4000 ED`, `LS-4000`, `SA-21` 등)은 각 소유자의 상표 또는 제품 식별 명칭이며, 오직 하드웨어 호환성 식별 목적으로만 사용됩니다.

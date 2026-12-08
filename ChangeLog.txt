@@ -1,0 +1,22 @@
+# Scan Studio for coolscan ChangeLog
+
+## [v1.0.0] - 2026-12-08
+### Initial Public Release
+- **검증된 Coolscan 하드웨어 직접 제어 (`coolscan/scanner.py`, `coolscan/transport.py`, `coolscan/usb_transport.py`, `coolscan/scsi_transport.py`, `coolscan/sense_codes.py`)**:
+  - **Coolscan V ED (`LS-50`, USB)** (`usbscan.sys`) 및 **Coolscan 4000 ED (`LS-4000`, FireWire / IEEE 1394)** (`scsiscan.sys`)와 **SA-21** 35mm 스트립 어댑터 지원.
+  - SANE `coolscan3` 프로토콜 참조 기반 표준 SCSI CDB 및 벤더 제어 명령 구현, 안전 I/O 취소(`IOCTL_CANCEL_IO` / `CancelIoEx`) 및 자동 초기화·배출 복구 지원.
+- **97 DPI 통스트립 연속 프리뷰 및 Y 오프셋 보정 (`coolscan/scanner.py`, `coolscan/gui/strip_canvas.py`)**:
+  - SA-21 필름 자동 감지(TUR 폴링) 및 6컷 연속 프리뷰(`scan_kind=0x02`), `LS-50` 전용 97 DPI 패딩 디코더 및 슬롯별 순차 폴백 지원.
+  - 토글형 자동 Y 오프셋 교차상관 보정(`프리뷰 시 자동 Y보정`), 모델별 `Y보정(mm)` 수동 미세조정, 400 DPI 1패스 빠른 프레임 프리뷰(미저장) 제공.
+- **최대 4000 DPI · 14-bit 단일 패스 고해상도 스캔 (`coolscan/scanner.py`)**:
+  - `400 / 500 / 666 / 800 / 1000 / 1333 / 2000 / 4000 DPI` 네이티브 해상도 및 최대 원샷 영역(`5959 × 3946 px` / `37.84 × 25.06 mm`) 무절단 단일 패스 스캔.
+  - 프레임 중심 광학 오토포커스(AF), 중앙 30% 측광 RGB 자동 노출(AE) 및 **Coolscan 4000 ED** 전용 `1x / 2x / 4x / 8x / 16x` 멀티샘플링 지원.
+- **IR v3 방향성 릿지 먼지·스크래치 자동 복원 (`coolscan/processing.py`)**:
+  - 적외선 채널(Window ID 9) 기반 다중 각도 방향성 릿지 검출, 이중 경로 히스테리시스, C-41 크로스토크 보정, `64×64` 서브타일 Telea 인페인팅 및 국소 상관 그레인 합성(은염 흑백 필름 자동 우회).
+  - 민감도 무관 IR 분석 캐시 및 진단용 Raw RGB+IR 16-bit 덤프(`raw_ir_dump`) 옵션 제공.
+- **Tab 2 실시간 현상, 비동기 프리뷰 및 FIFO 일괄 저장 (`coolscan/gui/main_window.py`, `coolscan/gui/histogram_widget.py`)**:
+  - C-41 컬러 네거티브, 흑백 네거티브, 슬라이드 현상, 실시간 RGB/휘도 히스토그램, `1400px` 비동기 프리뷰 워커(`결과 / 원본 네거티브 / IR 먼지 마스크`) 및 원본 픽셀 좌표 표시.
+  - 스캔과 분리된 FIFO 백그라운드 저장 워커(`ExportWorker`)로 `16-bit TIFF` / `JPEG (1~100%)` 저장 및 스캔 성공 장수 기반 파일명 시작 번호(Sequential No) 자동 증가 지원.
+- **시뮬레이션 모드 및 오픈소스 라이선스 체계 정비 (`coolscan/simulator.py`, `LICENSE`, `NOTICE`, `THIRD_PARTY_LICENSES.md`)**:
+  - 실기기·필름 없이 전체 파이프라인을 검증할 수 있는 시뮬레이터 모드 내장.
+  - `GPL-3.0-or-later` 라이선스, `NOTICE`, `THIRD_PARTY_LICENSES.md`, 앱 내 `정보 / 라이선스` 대화상자 및 포터블 실행/빌드 스크립트(`run_scan_studio.bat`, `build_exe.bat`) 적용.

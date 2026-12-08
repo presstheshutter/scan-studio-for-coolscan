@@ -1,0 +1,29 @@
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# PyInstaller / build outputs
+build/
+dist/
+*.spec
+
+# Personal scan outputs, verification assets & logs
+scans/
+outputs/
+docs/
+tools/
+tests/
+reference/
+*.log
+
+# IDE & OS metadata
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

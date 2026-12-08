@@ -1,0 +1,3136 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Main PyQt5 Studio window for Scan Studio for coolscan (V ED / 4000 ED / SA-21)."""
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import replace
+import os
+from pathlib import Path
+import queue
+import sys
+import threading
+import time
+from typing import Any, Optional
+
+import cv2
+import numpy as np
+from PyQt5.QtCore import QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt5.QtGui import QDesktopServices, QFont, QImage, QPixmap
+from PyQt5.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QTabWidget,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..processing import (
+    RenderParams,
+    _is_positive_film,
+    append_scan_debug_log,
+    compute_raw_ir_stats,
+    develop_film_frame,
+    develop_film_frame_pair,
+    prepare_ir_analysis,
+    remove_dust_ir,
+    remove_dust_ir_density,
+    restore_from_ir_analysis,
+    save_image,
+    save_raw_ir_dump,
+)
+from ..scanner import CoolscanScanner, DiagnosticSnapshot, ScanResult
+from ..simulator import SimulatedCoolscanScanner
+from ..transport import DeviceSummary, TransportError, create_transport, discover_all_scanners
+from .histogram_widget import HistogramWidget
+from .strip_canvas import FrameBox, StripCanvasWidget
+
+
+DARK_STYLESHEET = """
+QMainWindow, QWidget {
+    background-color: #161920;
+    color: #e6ebf2;
+    font-family: "Malgun Gothic", "Segoe UI", sans-serif;
+    font-size: 12px;
+}
+QGroupBox {
+    border: 1px solid #2b3240;
+    border-radius: 6px;
+    margin-top: 10px;
+    padding-top: 10px;
+    font-weight: bold;
+    color: #93c5fd;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 6px;
+}
+QPushButton {
+    background-color: #262d3b;
+    border: 1px solid #384254;
+    border-radius: 5px;
+    padding: 6px 12px;
+    color: #eef2f8;
+}
+QPushButton:hover {
+    background-color: #323c4e;
+    border-color: #52617d;
+}
+QPushButton:pressed {
+    background-color: #1f2531;
+}
+QPushButton:disabled {
+    background-color: #1d2129;
+    color: #656e7e;
+    border-color: #252b36;
+}
+QPushButton#primaryBtn {
+    background-color: #0284c7;
+    border-color: #38bdf8;
+    font-weight: bold;
+}
+QPushButton#primaryBtn:hover {
+    background-color: #0369a1;
+}
+QPushButton#accentBtn {
+    background-color: #d97706;
+    border-color: #fbbf24;
+    color: #0f172a;
+    font-weight: bold;
+}
+QPushButton#accentBtn:hover {
+    background-color: #b45309;
+    color: #ffffff;
+}
+QPushButton#dangerBtn {
+    background-color: #7f1d1d;
+    border-color: #ef4444;
+}
+QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit, QListWidget {
+    background-color: #111419;
+    border: 1px solid #2e3645;
+    border-radius: 4px;
+    padding: 4px 6px;
+    color: #e6ebf2;
+}
+QTabWidget::pane {
+    border: 1px solid #2b3240;
+    border-radius: 6px;
+    background-color: #161920;
+}
+QTabBar::tab {
+    background-color: #1e232d;
+    border: 1px solid #2b3240;
+    padding: 7px 16px;
+    margin-right: 3px;
+    border-top-left-radius: 5px;
+    border-top-right-radius: 5px;
+    color: #9ca7b8;
+}
+QTabBar::tab:selected {
+    background-color: #283142;
+    color: #ffffff;
+    font-weight: bold;
+    border-bottom-color: #283142;
+}
+QProgressBar {
+    border: 1px solid #2e3645;
+    border-radius: 4px;
+    background-color: #111419;
+    text-align: center;
+    height: 18px;
+}
+QProgressBar::chunk {
+    background-color: #0ea5e9;
+    border-radius: 3px;
+}
+QSlider::groove:horizontal {
+    height: 6px;
+    background: #272d3a;
+    border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    background: #38bdf8;
+    width: 14px;
+    height: 14px;
+    margin: -4px 0;
+    border-radius: 7px;
+}
+"""
+
+
+def _np_to_pixmap(rgb_u8: np.ndarray) -> QPixmap:
+    arr = np.ascontiguousarray(rgb_u8, dtype=np.uint8)
+    h, w, _ = arr.shape
+    qimg = QImage(arr.data, w, h, w * 3, QImage.Format_RGB888).copy()
+    return QPixmap.fromImage(qimg)
+
+
+def _orient_scan_landscape(result: ScanResult) -> tuple[np.ndarray, Optional[np.ndarray]]:
+    """Orient scanner coordinates (Y-along-strip, X-across-film) into landscape (H=24mm, W=36mm)."""
+    rgb = np.transpose(result.rgb, (1, 0, 2))
+    ir = np.transpose(result.ir, (1, 0)) if result.ir is not None else None
+    return rgb, ir
+
+
+def _apply_orientation_u8(img: np.ndarray, rotation_deg: int, flip_horizontal: bool) -> np.ndarray:
+    """Apply user rotation (CW steps matching processing.py) and horizontal flip to a uint8 image."""
+    rot = (rotation_deg % 360) // 90
+    if rot == 1:
+        img = np.rot90(img, k=3)
+    elif rot == 2:
+        img = np.rot90(img, k=2)
+    elif rot == 3:
+        img = np.rot90(img, k=1)
+    if flip_horizontal:
+        img = np.fliplr(img)
+    return np.ascontiguousarray(img)
+
+
+def _format_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    m, s = divmod(secs, 60)
+    return f"{m:02d}:{s:02d}"
+
+
+class ImagePreviewLabel(QLabel):
+    """QLabel with mouse tracking that maps hover positions to original-image (x, y) coordinates."""
+
+    mouseHovered = pyqtSignal(int, int)
+    mouseLeft = pyqtSignal()
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self.setMouseTracking(True)
+        self._source_w = 0
+        self._source_h = 0
+
+    def set_source_size(self, width: int, height: int) -> None:
+        self._source_w = max(0, int(width))
+        self._source_h = max(0, int(height))
+
+    def mouseMoveEvent(self, event) -> None:
+        pm = self.pixmap()
+        if pm is None or pm.isNull() or self._source_w <= 0 or self._source_h <= 0:
+            self.mouseLeft.emit()
+            super().mouseMoveEvent(event)
+            return
+
+        dpr = pm.devicePixelRatio() or 1.0
+        pw = pm.width() / dpr
+        ph = pm.height() / dpr
+        if pw <= 0.0 or ph <= 0.0:
+            self.mouseLeft.emit()
+            super().mouseMoveEvent(event)
+            return
+
+        cr = self.contentsRect()
+        left = cr.left() + (cr.width() - pw) * 0.5
+        top = cr.top() + (cr.height() - ph) * 0.5
+        pos = event.pos()
+        rx = pos.x() - left
+        ry = pos.y() - top
+        if 0.0 <= rx < pw and 0.0 <= ry < ph:
+            ix = min(self._source_w - 1, max(0, int(rx * self._source_w / pw)))
+            iy = min(self._source_h - 1, max(0, int(ry * self._source_h / ph)))
+            self.mouseHovered.emit(ix, iy)
+        else:
+            self.mouseLeft.emit()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self.mouseLeft.emit()
+        super().leaveEvent(event)
+
+
+class FilmPollWorker(QThread):
+    """Lightweight non-blocking background poll for SA-21 film insertion/removal."""
+
+    polled = pyqtSignal(bool, bool, object, object)
+    cancelFailed = pyqtSignal(str)
+
+    def __init__(self, scanner, usb_lock: threading.Lock, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.scanner = scanner
+        self.usb_lock = usb_lock
+
+    def cancel(self) -> None:
+        try:
+            self.scanner.cancel_pending_io()
+        except Exception as exc:
+            self.cancelFailed.emit(f"USB I/O 취소 요청 실패: {exc}")
+
+    def run(self) -> None:
+        if not self.usb_lock.acquire(blocking=False):
+            return
+        try:
+            ready, changed, sense = self.scanner.poll_film_state()
+            self.polled.emit(bool(ready), bool(changed), sense, None)
+        except Exception as exc:
+            self.polled.emit(False, False, None, exc)
+        finally:
+            self.usb_lock.release()
+
+
+class ScanWorker(QThread):
+    """Background worker executing scanner I/O off the UI thread."""
+
+    progressChanged = pyqtSignal(int, str)
+    diagnosticsReady = pyqtSignal(object)
+    stripReady = pyqtSignal(object)
+    yOffsetCalibrated = pyqtSignal(object, float, int)
+    frameScanned = pyqtSignal(int, object)
+    framePreviewed = pyqtSignal(int, object)
+    finishedTask = pyqtSignal(str, bool, str, object)
+    cancelFailed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        scanner,
+        action: str,
+        frames: Optional[list[FrameBox]] = None,
+        scan_cfg: Optional[dict] = None,
+        usb_lock: Optional[threading.Lock] = None,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.scanner = scanner
+        self.action = action
+        self.frames = frames or []
+        self.scan_cfg = scan_cfg or {}
+        self.usb_lock = usb_lock
+        self.cancel_event = threading.Event()
+        self.scanned_success_count: int = 0
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+        try:
+            self.scanner.cancel_pending_io()
+        except Exception as exc:
+            self.cancelFailed.emit(f"USB I/O 취소 요청 실패: {exc}")
+
+    def _emit_prog(self, frac: float, msg: str) -> None:
+        self.progressChanged.emit(max(0, min(100, int(round(frac * 100)))), msg)
+
+    def run(self) -> None:
+        if self.usb_lock is not None:
+            with self.usb_lock:
+                self._run_locked()
+        else:
+            self._run_locked()
+
+    def _run_locked(self) -> None:
+        try:
+            if self.action == "diagnostics":
+                self._emit_prog(0.1, "스캐너 & SA-21 연결 확인 중...")
+                snap = self.scanner.collect_diagnostics()
+                self.diagnosticsReady.emit(snap)
+                self._emit_prog(1.0, "진단 완료")
+                self.finishedTask.emit(self.action, True, "스캐너 연결 및 상태 확인 완료", None)
+
+            elif self.action == "eject":
+                self._emit_prog(0.2, "SA-21 필름 배출 중...")
+                self.scanner.eject_film(cancel_event=self.cancel_event)
+                self._emit_prog(1.0, "배출 완료")
+                self.finishedTask.emit(self.action, True, "필름을 SA-21에서 배출했습니다.", None)
+
+            elif self.action == "strip_overview":
+                dpi = int(self.scan_cfg.get("overview_dpi", 100))
+                length_mm = float(self.scan_cfg.get("strip_length_mm", 232.0))
+                height_mm = float(
+                    self.scan_cfg.get("strip_height_mm", getattr(self.scanner, "max_x_mm", 25.06))
+                )
+                auto_y_cal = bool(self.scan_cfg.get("auto_y_calibrate", False))
+                if not auto_y_cal:
+                    res = self.scanner.scan_strip_overview(
+                        dpi=dpi,
+                        length_mm=length_mm,
+                        height_mm=height_mm,
+                        cancel_event=self.cancel_event,
+                        progress_cb=self._emit_prog,
+                    )
+                    self.stripReady.emit(res)
+                    self.finishedTask.emit(
+                        self.action,
+                        True,
+                        f"통스트립 프리뷰 완료 ({res.width_px}x{res.height_px}, {res.elapsed_s:.2f}s)",
+                        None,
+                    )
+                else:
+                    res = self.scanner.scan_strip_overview(
+                        dpi=dpi,
+                        length_mm=length_mm,
+                        height_mm=height_mm,
+                        cancel_event=self.cancel_event,
+                        progress_cb=lambda frac, msg: self._emit_prog(0.65 * frac, msg),
+                    )
+                    self.stripReady.emit(res)
+                    measured, conf, used_frame = self.scanner.calibrate_strip_y_offset(
+                        res,
+                        cancel_event=self.cancel_event,
+                        progress_cb=lambda frac, msg: self._emit_prog(0.65 + 0.35 * frac, msg),
+                    )
+                    self.yOffsetCalibrated.emit(measured, float(conf), int(used_frame))
+                    if measured is not None:
+                        done_msg = (
+                            f"통스트립 프리뷰 및 자동 Y보정 완료 "
+                            f"({measured:+.2f} mm, 신뢰도 {conf:.2f}, F{used_frame} · {res.elapsed_s:.2f}s)"
+                        )
+                    else:
+                        done_msg = (
+                            f"통스트립 프리뷰 완료 (자동 Y보정 신뢰도 낮음 {conf:.2f} — 기존 오프셋 유지)"
+                        )
+                    self._emit_prog(1.0, "통스트립 프리뷰 완료")
+                    self.finishedTask.emit(self.action, True, done_msg, None)
+
+            elif self.action == "preview_frame":
+                box = self.frames[0]
+                res = self.scanner.scan_window(
+                    x_mm=box.x_mm,
+                    y_mm=box.y_mm,
+                    w_mm=box.height_mm,
+                    h_mm=box.length_mm,
+                    dpi=400,
+                    bit_depth=14,
+                    include_ir=False,
+                    autofocus_first=False,
+                    multisampling=1,
+                    cancel_event=self.cancel_event,
+                    progress_cb=self._emit_prog,
+                    skip_ae=True,
+                )
+                self.framePreviewed.emit(box.index, res)
+                self._emit_prog(1.0, "빠른 프리뷰 완료")
+                self.finishedTask.emit(
+                    self.action,
+                    True,
+                    f"F{box.index} 빠른 프리뷰 완료 (미저장 · {res.elapsed_s:.2f}s)",
+                    None,
+                )
+
+            elif self.action == "scan_frames":
+                total = len(self.frames)
+                dpi = int(self.scan_cfg.get("dpi", 2000))
+                bit_depth = int(self.scan_cfg.get("bit_depth", 14))
+                include_ir = bool(self.scan_cfg.get("include_ir", True))
+                af = bool(self.scan_cfg.get("autofocus", False))
+                multisampling = int(self.scan_cfg.get("multisampling", 1))
+
+                for i, box in enumerate(self.frames):
+                    if self.cancel_event.is_set():
+                        raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+
+                    def sub_cb(frac: float, msg: str, idx: int = i, fnum: int = box.index) -> None:
+                        overall = (idx + frac) / max(1, total)
+                        self._emit_prog(overall, f"[F{fnum} ({idx + 1}/{total})] {msg}")
+
+                    res = self.scanner.scan_window(
+                        x_mm=box.x_mm,
+                        y_mm=box.y_mm,
+                        w_mm=box.height_mm,
+                        h_mm=box.length_mm,
+                        dpi=dpi,
+                        bit_depth=bit_depth,
+                        include_ir=include_ir,
+                        autofocus_first=af,
+                        multisampling=multisampling,
+                        cancel_event=self.cancel_event,
+                        progress_cb=sub_cb,
+                    )
+                    if float(res.h_mm) < float(box.length_mm) - 0.5:
+                        self._emit_prog(
+                            (i + 1) / max(1, total),
+                            f"[F{box.index}] 스캐너 이송 한계(약 227 mm) 초과 — 끝 {box.length_mm - res.h_mm:.1f} mm는 물리적으로 스캔 불가",
+                        )
+                    self.scanned_success_count += 1
+                    self.frameScanned.emit(box.index, res)
+
+                self._emit_prog(1.0, "스캔 완료")
+                self.finishedTask.emit(self.action, True, f"{total}개 프레임 스캔 완료", None)
+        except InterruptedError as exc:
+            self.finishedTask.emit(self.action, False, str(exc), exc)
+        except Exception as exc:
+            if self.cancel_event.is_set():
+                self.finishedTask.emit(self.action, False, "사용자 요청으로 작업이 중단되었습니다.", exc)
+            else:
+                self.finishedTask.emit(self.action, False, f"오류: {exc}", exc)
+
+
+def _export_scan_result(
+    *,
+    res: ScanResult,
+    params: RenderParams,
+    out_dir: Path,
+    prefix: str,
+    fmt: str,
+    start_num: int,
+    prevent_overwrite: bool,
+    jpeg_quality: int,
+    frame_index: int,
+    dump_raw_ir: bool = False,
+) -> list[str]:
+    """Run single-pass IR cleaning, develop & save outputs, log IR diagnostics, and optionally dump raw RGB+IR."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_rgb, raw_ir = _orient_scan_landscape(res)
+    out_num = max(1, (start_num - 1) + frame_index)
+    base_stem = f"{prefix}_F{out_num:02d}"
+    exts = []
+    if fmt in ("tif", "both"):
+        exts.append("tif")
+    if fmt in ("jpg", "both"):
+        exts.append("jpg")
+
+    stem = base_stem
+    if prevent_overwrite:
+        suffix = 2
+        while any((out_dir / f"{stem}.{ext}").exists() for ext in exts):
+            stem = f"{base_stem}_{suffix}"
+            suffix += 1
+
+    ir_diag: dict = {}
+    ir_mask: Optional[np.ndarray] = None
+    ir_state: Optional[dict[str, Any]] = None
+    if params.ir_dust_removal and raw_ir is not None and params.film_type != "bw_negative":
+        need_rgb = _is_positive_film(params.film_type)
+        work_rgb, ir_mask, ir_state = remove_dust_ir_density(
+            raw_rgb,
+            raw_ir,
+            dpi=res.dpi,
+            sensitivity=params.ir_sensitivity,
+            film_type=params.film_type,
+            diag=ir_diag,
+            reconstruct_rgb=need_rgb,
+        )
+    else:
+        work_rgb = raw_rgb
+        if params.film_type == "bw_negative":
+            reason = "bw_negative"
+        elif not params.ir_dust_removal:
+            reason = "ir_disabled"
+        else:
+            reason = "raw_ir_none"
+        ir_diag = {
+            "skipped_reason": reason,
+            "sensitivity": float(params.ir_sensitivity),
+            "film_type": str(params.film_type),
+            "dpi": int(res.dpi),
+            "defect_px": 0,
+            "defect_ratio": 0.0,
+        }
+
+    raw_ir_stats = compute_raw_ir_stats(raw_ir)
+    append_scan_debug_log("export_ir_diag", {
+        "stem": stem,
+        "frame_index": frame_index,
+        "dpi": res.dpi,
+        "bit_depth": res.bit_depth,
+        "film_type": params.film_type,
+        "ir_dust_removal": params.ir_dust_removal,
+        "ir_sensitivity": params.ir_sensitivity,
+        "raw_ir_stats": raw_ir_stats,
+        "ir_diag": ir_diag,
+    })
+
+    saved_files: list[str] = []
+    if fmt == "both":
+        img16, img8 = develop_film_frame_pair(
+            work_rgb, params, raw_ir=None, dpi=res.dpi, ir_state=ir_state
+        )
+        tif_path = out_dir / f"{stem}.tif"
+        save_image(img16, str(tif_path), dpi=res.dpi)
+        saved_files.append(tif_path.name)
+        jpg_path = out_dir / f"{stem}.jpg"
+        save_image(img8, str(jpg_path), dpi=res.dpi, jpeg_quality=jpeg_quality)
+        saved_files.append(jpg_path.name)
+    elif fmt == "tif":
+        img16 = develop_film_frame(
+            work_rgb, params, raw_ir=None, output_16bit=True, dpi=res.dpi, ir_state=ir_state
+        )
+        tif_path = out_dir / f"{stem}.tif"
+        save_image(img16, str(tif_path), dpi=res.dpi)
+        saved_files.append(tif_path.name)
+    elif fmt == "jpg":
+        img8 = develop_film_frame(
+            work_rgb, params, raw_ir=None, output_16bit=False, dpi=res.dpi, ir_state=ir_state
+        )
+        jpg_path = out_dir / f"{stem}.jpg"
+        save_image(img8, str(jpg_path), dpi=res.dpi, jpeg_quality=jpeg_quality)
+        saved_files.append(jpg_path.name)
+
+    if dump_raw_ir:
+        scan_meta = {
+            "frame_index": int(frame_index),
+            "dpi": int(res.dpi),
+            "bit_depth": int(res.bit_depth),
+            "width_px": int(res.width_px),
+            "height_px": int(res.height_px),
+            "x_mm": float(res.x_mm),
+            "y_mm": float(res.y_mm),
+            "w_mm": float(res.w_mm),
+            "h_mm": float(res.h_mm),
+            "elapsed_s": float(res.elapsed_s),
+            "focus_pos": res.focus_pos,
+            "multisampling": int(getattr(res, "multisampling", 1)),
+            "oriented_shape": [int(raw_rgb.shape[0]), int(raw_rgb.shape[1]), int(raw_rgb.shape[2])],
+        }
+        dumped = save_raw_ir_dump(
+            raw_rgb=raw_rgb,
+            raw_ir=raw_ir,
+            params=params,
+            dump_dir=out_dir / "raw_ir_dump",
+            stem=stem,
+            scan_meta=scan_meta,
+            ir_mask=ir_mask,
+            ir_diag=ir_diag,
+        )
+        saved_files.append(f"raw_ir_dump/{stem} ({len(dumped)}개)")
+
+    return saved_files
+
+
+class ExportWorker(QThread):
+    """Dedicated FIFO background worker for film developing & saving in parallel with scanning."""
+
+    frameExported = pyqtSignal(int, list)
+    exportFailed = pyqtSignal(int, str)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._queue: queue.Queue = queue.Queue()
+
+    def enqueue(self, job: dict) -> None:
+        self._queue.put(job)
+
+    def stop(self) -> None:
+        self._queue.put(None)
+
+    def run(self) -> None:
+        while True:
+            job = self._queue.get()
+            if job is None:
+                self._queue.task_done()
+                break
+            frame_index: int = job["frame_index"]
+            try:
+                saved = self._process_job(job)
+                self.frameExported.emit(frame_index, saved)
+            except Exception as exc:
+                self.exportFailed.emit(frame_index, str(exc))
+            finally:
+                self._queue.task_done()
+
+    @staticmethod
+    def _process_job(job: dict) -> list[str]:
+        return _export_scan_result(
+            res=job["res"],
+            params=job["params"],
+            out_dir=Path(job["out_dir"]),
+            prefix=job["prefix"],
+            fmt=job["fmt"],
+            start_num=job["start_num"],
+            prevent_overwrite=job["prevent_overwrite"],
+            jpeg_quality=job["jpeg_quality"],
+            frame_index=job["frame_index"],
+            dump_raw_ir=bool(job.get("dump_raw_ir", False)),
+        )
+
+
+def _ir_to_u8_gray(src_ir: np.ndarray, is_u16: bool) -> np.ndarray:
+    """Convert float32 or integer IR array to uint8 grayscale using the source proxy dtype."""
+    if is_u16:
+        return (np.clip(src_ir, 0, 65535).astype(np.uint16) >> 8).astype(np.uint8)
+    return np.clip(src_ir + 0.5, 0, 255).astype(np.uint8)
+
+
+def _format_mode2_ir_label(mask: Optional[np.ndarray], diag: Optional[dict]) -> str:
+    reason = (diag or {}).get("skipped_reason")
+    if reason == "bw_negative":
+        return "IR 마스크 (생략: bw_negative)"
+    if reason == "dark_leader":
+        return "IR 마스크 (생략: dark_leader)"
+    if reason == "defect_ratio_gt_0.22":
+        return "IR 마스크 (안전장치 생략: >22%)"
+    if reason == "defect_ratio_zero":
+        return "IR 마스크 (검출 픽셀: 0 · 결함 없음)"
+    cnt = int((mask > 0).sum()) if mask is not None else 0
+    return f"IR 마스크 (검출 픽셀: {cnt})"
+
+
+def _render_mode2_overlay(
+    ir_u8: np.ndarray,
+    mask: Optional[np.ndarray],
+    rotation_deg: int,
+    flip_horizontal: bool,
+) -> np.ndarray:
+    vis = np.stack([ir_u8, ir_u8, ir_u8], axis=-1)
+    if mask is not None:
+        vis[mask > 0] = [255, 64, 64]
+    return _apply_orientation_u8(vis, rotation_deg, flip_horizontal)
+
+
+class PreviewWorker(QThread):
+    """Single-slot latest-wins worker executing Tab 2 IR cleaning & developing off the GUI thread."""
+
+    previewReady = pyqtSignal(int, object)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._cond = threading.Condition()
+        self._pending_job: Optional[dict[str, Any]] = None
+        self._stop_requested = False
+
+    def submit(self, gen: int, job: dict[str, Any]) -> None:
+        with self._cond:
+            self._pending_job = {"gen": int(gen), **job}
+            self._cond.notify()
+
+    def clear_pending(self) -> None:
+        with self._cond:
+            self._pending_job = None
+
+    def stop(self) -> None:
+        with self._cond:
+            self._stop_requested = True
+            self._pending_job = None
+            self._cond.notify()
+
+    def run(self) -> None:
+        while True:
+            with self._cond:
+                while self._pending_job is None and not self._stop_requested:
+                    self._cond.wait()
+                if self._stop_requested:
+                    return
+                job = self._pending_job
+                self._pending_job = None
+
+            if job is None:
+                continue
+            gen = int(job["gen"])
+            try:
+                result = self._execute_job(job)
+            except Exception as exc:
+                result = {"fidx": job.get("fidx"), "scan_gen": job.get("scan_gen"), "error": str(exc)}
+            self.previewReady.emit(gen, result)
+
+    @staticmethod
+    def _execute_job(job: dict[str, Any]) -> dict[str, Any]:
+        fidx: int = job["fidx"]
+        scan_gen: int = job["scan_gen"]
+        mode: int = job["mode"]
+        params: RenderParams = job["params"]
+        proxy_rgb: np.ndarray = job["proxy_rgb"]
+        proxy_ir: Optional[np.ndarray] = job["proxy_ir"]
+        proxy_dpi: int = int(job["proxy_dpi"])
+        compare_orig: bool = bool(job.get("compare_orig", False))
+        cached_entry: Optional[dict[str, Any]] = job.get("cached_entry")
+        cache_key = job.get("cache_key")
+
+        new_cache_entry: Optional[dict[str, Any]] = None
+        new_analysis_entry: Optional[dict[str, Any]] = None
+        active_entry = cached_entry
+        analysis_key = job.get("analysis_key")
+
+        if job.get("need_ir_compute") and active_entry is None and proxy_ir is not None:
+            analysis = job.get("cached_analysis")
+            full_rgb = job.get("full_rgb")
+            full_ir = job.get("full_ir")
+            full_dpi = int(job.get("full_dpi", proxy_dpi))
+            if analysis is None and full_rgb is not None and full_ir is not None:
+                analysis = prepare_ir_analysis(
+                    full_rgb,
+                    full_ir,
+                    dpi=full_dpi,
+                    film_type=params.film_type,
+                )
+                new_analysis_entry = analysis
+
+            ir_diag: dict[str, Any] = {}
+            need_rgb = _is_positive_film(params.film_type)
+            if analysis is not None:
+                src_rgb = full_rgb if (full_rgb is not None and need_rgb) else proxy_rgb
+                work_rgb, ir_mask, ir_state = restore_from_ir_analysis(
+                    src_rgb,
+                    analysis,
+                    sensitivity=params.ir_sensitivity,
+                    diag=ir_diag,
+                    reconstruct_rgb=need_rgb,
+                    target_max_dim=1400,
+                )
+                ir_aligned_u8 = ir_state.get("ir_aligned_u8") if ir_state else None
+                if ir_aligned_u8 is None:
+                    ir_aligned_u8 = _ir_to_u8_gray(proxy_ir, proxy_ir.dtype == np.uint16)
+            else:
+                work_rgb, ir_mask, ir_state = remove_dust_ir_density(
+                    proxy_rgb,
+                    proxy_ir,
+                    dpi=proxy_dpi,
+                    sensitivity=params.ir_sensitivity,
+                    film_type=params.film_type,
+                    diag=ir_diag,
+                    reconstruct_rgb=need_rgb,
+                )
+                src_ir = (
+                    ir_state["ir_aligned"]
+                    if (ir_state and ir_state.get("ir_aligned") is not None)
+                    else proxy_ir
+                )
+                ir_aligned_u8 = _ir_to_u8_gray(src_ir, proxy_ir.dtype == np.uint16)
+            trimmed_state = {
+                "cleaned_density_f32": ir_state.get("cleaned_density_f32") if ir_state else None,
+                "base_rgb_norm": ir_state.get("base_rgb_norm") if ir_state else None,
+            }
+            active_entry = {
+                "cleaned_rgb": work_rgb,
+                "defect_mask": ir_mask,
+                "ir_state": trimmed_state,
+                "ir_aligned_u8": ir_aligned_u8,
+                "diag": ir_diag,
+            }
+            new_cache_entry = active_entry
+
+        if mode == 0:
+            if compare_orig:
+                render_params = RenderParams(
+                    film_type=params.film_type,
+                    sharpness=0.0,
+                    rotation_deg=params.rotation_deg,
+                    flip_horizontal=params.flip_horizontal,
+                    ir_dust_removal=False,
+                )
+                work_rgb = proxy_rgb
+                dev_ir_state = None
+                ir_label = "원본 비교 (보정 OFF)"
+            else:
+                render_params = replace(params, ir_dust_removal=False)
+                if active_entry is not None and params.ir_dust_removal and proxy_ir is not None and params.film_type != "bw_negative":
+                    work_rgb = active_entry["cleaned_rgb"]
+                    dev_ir_state = None if _is_positive_film(params.film_type) else active_entry["ir_state"]
+                    reason = (active_entry.get("diag") or {}).get("skipped_reason")
+                    if reason == "dark_leader":
+                        ir_label = "IR 보정 생략 (dark_leader)"
+                    elif reason == "defect_ratio_gt_0.22":
+                        ir_label = "IR 보정 생략 (>22%)"
+                    else:
+                        ir_label = "IR 보정 ON"
+                else:
+                    work_rgb = proxy_rgb
+                    dev_ir_state = None
+                    ir_label = "IR 보정 OFF"
+
+            disp_u8 = develop_film_frame(
+                work_rgb,
+                render_params,
+                raw_ir=None,
+                output_16bit=False,
+                dpi=proxy_dpi,
+                ir_state=dev_ir_state,
+            )
+            is_gray = params.film_type == "bw_negative"
+        else:
+            assert active_entry is not None
+            ir_u8 = active_entry["ir_aligned_u8"]
+            mask = active_entry["defect_mask"]
+            disp_u8 = _render_mode2_overlay(ir_u8, mask, params.rotation_deg, params.flip_horizontal)
+            ir_label = _format_mode2_ir_label(mask, active_entry.get("diag"))
+            is_gray = True
+
+        return {
+            "fidx": fidx,
+            "scan_gen": scan_gen,
+            "mode": mode,
+            "params": params,
+            "disp_u8": disp_u8,
+            "ir_label": ir_label,
+            "is_grayscale": is_gray,
+            "cache_key": cache_key,
+            "cache_entry": new_cache_entry,
+            "analysis_key": analysis_key,
+            "analysis_entry": new_analysis_entry,
+        }
+
+
+class CoolscanMainWindow(QMainWindow):
+    """Scan Studio for coolscan main window with manual strip framing & C-41 develop."""
+
+    def __init__(
+        self,
+        initial_simulation: bool = False,
+        auto_connect: bool = True,
+        enable_film_watch: bool = True,
+        settings: Optional[QSettings] = None,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Scan Studio for coolscan (V ED · 4000 ED · SA-21)")
+        self.resize(1340, 840)
+        self.setStyleSheet(DARK_STYLESHEET)
+
+        self.real_scanner = CoolscanScanner()
+        self.sim_scanner = SimulatedCoolscanScanner()
+        self._simulation_mode = initial_simulation
+        self._auto_connect = auto_connect
+        self._enable_film_watch = enable_film_watch
+        self._settings = settings if settings is not None else QSettings("ScanStudioForCoolscan", "ScanStudioForCoolscan")
+
+        self._usb_lock = threading.Lock()
+        self._worker: Optional[ScanWorker] = None
+        self._poll_worker: Optional[FilmPollWorker] = None
+        self._close_pending = False
+        self._export_worker = ExportWorker(parent=self)
+        self._export_worker.frameExported.connect(self._on_frame_exported)
+        self._export_worker.exportFailed.connect(self._on_frame_export_failed)
+        self._export_worker.start()
+        self._last_film_ready: Optional[bool] = None
+        self._pending_auto_preview = False
+        self._silent_diag_failure = False
+        self._connected_product: str = ""
+        self._connected_adapter: str = "SA-21"
+        self._task_start_t: float = 0.0
+        self._last_task_is_batch: bool = False
+        self._session_scan_success_count: int = 0
+        self._current_batch_start_num: int = 1
+        self._frame_start_nums: dict[int, int] = {}
+
+        self._raw_strip_result: Optional[ScanResult] = None
+        self._strip_show_positive = True
+        self._strip_len_mm = 232.0
+        self._strip_height_mm = 25.06
+
+        # Per-frame cached raw scans, lightweight Tab 2 proxies, and render parameters
+        self._scanned_frames: dict[int, ScanResult] = {}
+        self._preview_only_frames: set[int] = set()
+        self._saved_y_offsets: dict[str, float] = {}
+        self._frame_scan_gen: dict[int, int] = {}
+        self._preview_gen: int = 0
+        self._preview_proxies: dict[int, tuple[np.ndarray, Optional[np.ndarray], int]] = {}
+        self._ir_proxy_cache: OrderedDict[tuple[int, int, str, int], dict[str, Any]] = OrderedDict()
+        self._ir_proxy_cache_max: int = 12
+        self._ir_analysis_cache: OrderedDict[tuple[int, int, str], dict[str, Any]] = OrderedDict()
+        self._ir_analysis_cache_max: int = 4
+        self._preview_worker = PreviewWorker(parent=self)
+        self._preview_worker.previewReady.connect(self._on_preview_ready)
+        self._preview_worker.start()
+        self._frame_params: dict[int, RenderParams] = {}
+        self._default_params = RenderParams()
+        self._last_film_type = self._default_params.film_type
+        self._last_dev_pixmap: Optional[QPixmap] = None
+        self._updating_controls = False
+        self._saved_multisampling: int = 1
+        self._is_busy: bool = False
+
+        if getattr(sys, "frozen", False):
+            default_out = str(Path(sys.executable).resolve().parent / "scans")
+        else:
+            default_out = str(Path.cwd() / "scans")
+        self._output_dir = default_out
+
+        self._preview_debounce_timer = QTimer(self)
+        self._preview_debounce_timer.setSingleShot(True)
+        self._preview_debounce_timer.setInterval(45)
+        self._preview_debounce_timer.timeout.connect(self._update_develop_preview)
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(2000)
+        self._poll_timer.timeout.connect(self._on_poll_timer_tick)
+
+        self._build_ui()
+        self._refresh_scanner_list(preserve_selection=False, bind=not initial_simulation)
+        self._apply_preset(6, reset_offset=True)
+        self._load_settings()
+        self._sync_y_offset_ui_for_scanner()
+        self._sync_dev_controls_from_params(self._default_params)
+        self._update_multisampling_ui()
+
+        if initial_simulation:
+            self._chk_sim.setChecked(True)
+            self._on_connect_clicked()
+        elif self._auto_connect:
+            QTimer.singleShot(250, self._on_startup_auto_connect)
+
+        if self._enable_film_watch:
+            self._poll_timer.start()
+
+    # --- UI Construction ---
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(10, 8, 10, 10)
+        outer.setSpacing(8)
+
+        # 1. Top Toolbar
+        toolbar = QFrame()
+        toolbar.setStyleSheet("QFrame { background-color: #1c2029; border: 1px solid #2b3240; border-radius: 6px; }")
+        tb_lay = QHBoxLayout(toolbar)
+        tb_lay.setContentsMargins(8, 4, 8, 4)
+        tb_lay.setSpacing(6)
+
+        title_lbl = QLabel("Scan Studio for coolscan")
+        title_lbl.setFont(QFont("Malgun Gothic", 11, QFont.Bold))
+        title_lbl.setStyleSheet("color: #f8fafc; border: none;")
+        tb_lay.addWidget(title_lbl)
+
+        self._status_badge = QLabel()
+        self._status_badge.setTextFormat(Qt.RichText)
+        self._status_badge.setStyleSheet(
+            "background: transparent; border: none; color: #cbd5e1; padding: 0 4px; font-weight: 600;"
+        )
+        self._set_status_indicator("미연결", "#64748b")
+        tb_lay.addWidget(self._status_badge)
+
+        self._combo_scanner = QComboBox()
+        self._combo_scanner.setMinimumWidth(250)
+        self._combo_scanner.setToolTip("연결된 Coolscan 스캐너(USB V ED / FireWire 4000 ED)를 선택합니다.")
+        self._combo_scanner.currentIndexChanged.connect(self._on_scanner_selected)
+        tb_lay.addWidget(self._combo_scanner)
+
+        self._btn_refresh_devs = QPushButton("새로고침")
+        self._btn_refresh_devs.setToolTip("USB 및 FireWire 스캐너 목록을 다시 검색합니다.")
+        self._btn_refresh_devs.clicked.connect(lambda: self._refresh_scanner_list(preserve_selection=True))
+        tb_lay.addWidget(self._btn_refresh_devs)
+
+        tb_lay.addStretch(1)
+
+        self._chk_auto_preview = QCheckBox("필름 감지 시 자동 프리뷰")
+        self._chk_auto_preview.setChecked(True)
+        self._chk_auto_preview.setToolTip("SA-21에 필름 삽입이 감지되면 자동으로 100 DPI 통스트립 프리뷰를 실행합니다.")
+        tb_lay.addWidget(self._chk_auto_preview)
+
+        self._chk_sim = QCheckBox("시뮬레이션 모드 (실기기/필름 없이 테스트)")
+        self._chk_sim.toggled.connect(self._on_sim_toggled)
+        tb_lay.addWidget(self._chk_sim)
+
+        self._btn_connect = QPushButton("스캐너 연결")
+        self._btn_connect.clicked.connect(self._on_connect_clicked)
+        tb_lay.addWidget(self._btn_connect)
+
+        self._btn_diag = QPushButton("SA-21 진단")
+        self._btn_diag.clicked.connect(self._on_diag_clicked)
+        tb_lay.addWidget(self._btn_diag)
+
+        self._btn_eject = QPushButton("필름 배출")
+        self._btn_eject.clicked.connect(self._on_eject_clicked)
+        tb_lay.addWidget(self._btn_eject)
+
+        self._btn_about = QPushButton("정보 / 라이선스")
+        self._btn_about.setToolTip("애플리케이션 정보, 라이선스 및 오픈소스 고지를 확인합니다.")
+        self._btn_about.clicked.connect(self._on_about_clicked)
+        tb_lay.addWidget(self._btn_about)
+
+        outer.addWidget(toolbar)
+
+        # 2. Main Split Content (Left Tabs + Right Scan/Save Panel)
+        splitter = QSplitter(Qt.Horizontal)
+        outer.addWidget(splitter, stretch=1)
+
+        self._tabs = QTabWidget()
+        splitter.addWidget(self._tabs)
+        splitter.addWidget(self._build_right_panel())
+        splitter.setSizes([980, 330])
+
+        self._tabs.addTab(self._build_strip_tab(), "1. 통스트립 파노라마 && 프레임 지정")
+        self._tabs.addTab(self._build_develop_tab(), "2. 프레임 보정 && IR 먼지 확인")
+
+    def _build_strip_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        # Action row 1: Preview Scan, Auto-Align & Preset Buttons
+        row1 = QHBoxLayout()
+        row1.setSpacing(5)
+        self._btn_scan_strip = QPushButton("통스트립 프리뷰 스캔 (100 DPI)")
+        self._btn_scan_strip.setObjectName("primaryBtn")
+        self._btn_scan_strip.clicked.connect(self._on_scan_strip_clicked)
+        row1.addWidget(self._btn_scan_strip)
+
+        self._btn_toggle_strip_inv = QPushButton("보기: 반전 컬러")
+        self._btn_toggle_strip_inv.clicked.connect(self._on_toggle_strip_view)
+        row1.addWidget(self._btn_toggle_strip_inv)
+
+        self._btn_auto_align = QPushButton("자동 위치 맞춤")
+        self._btn_auto_align.setToolTip("통스트립 프리뷰의 프레임 경계를 분석해 시작 오프셋과 피치를 자동 정렬합니다.")
+        self._btn_auto_align.clicked.connect(self._on_auto_align_frames_clicked)
+        row1.addWidget(self._btn_auto_align)
+
+        self._chk_auto_y_cal = QCheckBox("프리뷰 시 자동 Y보정")
+        self._chk_auto_y_cal.setChecked(False)
+        self._chk_auto_y_cal.setToolTip(
+            "해제 시 현재와 동일하게 통스트립 프리뷰만 실행합니다. "
+            "선택 시 프리뷰 직후 저해상도 1패스 프로브로 현재 스트립의 실제 Y 오프셋(mm)을 자동 측정·적용합니다."
+        )
+        row1.addWidget(self._chk_auto_y_cal)
+
+        row1.addSpacing(6)
+        for label, count in [("35mm 6컷", 6), ("35mm 4컷", 4), ("하프 12컷", 12)]:
+            btn = QPushButton(label)
+            btn.clicked.connect(lambda _=False, c=count: self._apply_preset(c, reset_offset=False))
+            row1.addWidget(btn)
+
+        row1.addStretch(1)
+        for z_txt, z_tip, z_w, z_arg in [
+            ("-", "스트립 축소", 30, 1.0 / 1.25),
+            ("100%", "스트립 확대 초기화 (마우스 휠로도 확대/축소 가능)", 52, None),
+            ("+", "스트립 확대", 30, 1.25),
+        ]:
+            btn_z = QPushButton(z_txt)
+            btn_z.setFixedWidth(z_w)
+            btn_z.setStyleSheet("padding: 5px 4px;")
+            btn_z.setToolTip(z_tip)
+            btn_z.clicked.connect(lambda _=False, arg=z_arg: self._adjust_strip_zoom(arg))
+            if z_arg is None:
+                self._btn_strip_zoom_reset = btn_z
+            row1.addWidget(btn_z)
+        lay.addLayout(row1)
+
+        # Action row 2: Pitch, Start Offset, Add/Remove, Fine & Batch Nudge
+        row2 = QHBoxLayout()
+        row2.setSpacing(4)
+        row2.addWidget(QLabel("시작(mm):"))
+        self._spin_offset = QDoubleSpinBox()
+        self._spin_offset.setRange(0.0, 50.0)
+        self._spin_offset.setSingleStep(0.5)
+        self._spin_offset.setValue(2.5)
+        row2.addWidget(self._spin_offset)
+
+        row2.addWidget(QLabel("피치(mm):"))
+        self._spin_pitch = QDoubleSpinBox()
+        self._spin_pitch.setRange(15.0, 45.0)
+        self._spin_pitch.setSingleStep(0.2)
+        self._spin_pitch.setValue(38.0)
+        row2.addWidget(self._spin_pitch)
+
+        row2.addWidget(QLabel("길이(mm):"))
+        self._spin_flen = QDoubleSpinBox()
+        self._spin_flen.setRange(14.0, 50.0)
+        self._spin_flen.setDecimals(2)
+        self._spin_flen.setSingleStep(0.5)
+        self._spin_flen.setValue(37.84)
+        self._spin_flen.setToolTip(f"프레임 가로 길이 (단일 패스 최대 {CoolscanScanner.MAX_SINGLE_PASS_MM:.2f} mm)")
+        self._spin_flen.valueChanged.connect(self._on_flen_changed)
+        row2.addWidget(self._spin_flen)
+
+        row2.addWidget(QLabel("Y보정(mm):"))
+        self._spin_y_offset = QDoubleSpinBox()
+        self._spin_y_offset.setRange(-15.0, 15.0)
+        self._spin_y_offset.setDecimals(2)
+        self._spin_y_offset.setSingleStep(0.2)
+        self._spin_y_offset.setToolTip(
+            "프리뷰 대비 본스캔 Y축 오프셋(mm). "
+            "+ 값은 스캔 시작점을 오른쪽으로 옮겨 결과물을 왼쪽으로 당기고, "
+            "- 값은 스캔 시작점을 왼쪽으로 옮겨 결과물을 오른쪽으로 밉니다."
+        )
+        self._spin_y_offset.valueChanged.connect(self._on_y_offset_changed)
+        row2.addWidget(self._spin_y_offset)
+
+        btn_relayout = QPushButton("재배치")
+        btn_relayout.clicked.connect(self._on_relayout_clicked)
+        row2.addWidget(btn_relayout)
+
+        btn_add_cut = QPushButton("컷 추가")
+        btn_add_cut.setMinimumWidth(68)
+        btn_add_cut.setToolTip("새 프레임 컷을 추가합니다.")
+        btn_add_cut.clicked.connect(self._on_add_frame_clicked)
+        row2.addWidget(btn_add_cut)
+
+        btn_del_cut = QPushButton("컷 삭제")
+        btn_del_cut.setMinimumWidth(68)
+        btn_del_cut.setToolTip("선택한 프레임 컷을 삭제합니다 (Del).")
+        btn_del_cut.clicked.connect(self._on_del_frame_clicked)
+        row2.addWidget(btn_del_cut)
+
+        btn_nudge_l = QPushButton("◀ -0.5")
+        btn_nudge_l.setToolTip("선택 컷을 왼쪽으로 0.5mm 이동 (키보드 ← / Shift+←)")
+        btn_nudge_l.clicked.connect(lambda: self._nudge_selected(-0.5))
+        row2.addWidget(btn_nudge_l)
+
+        btn_nudge_r = QPushButton("+0.5 ▶")
+        btn_nudge_r.setToolTip("선택 컷을 오른쪽으로 0.5mm 이동 (키보드 → / Shift+→)")
+        btn_nudge_r.clicked.connect(lambda: self._nudge_selected(0.5))
+        row2.addWidget(btn_nudge_r)
+
+        btn_all_l = QPushButton("전체 ◀")
+        btn_all_l.setToolTip("모든 프레임을 함께 왼쪽으로 0.5mm 이동")
+        btn_all_l.clicked.connect(lambda: self._nudge_all(-0.5))
+        row2.addWidget(btn_all_l)
+
+        btn_all_r = QPushButton("전체 ▶")
+        btn_all_r.setToolTip("모든 프레임을 함께 오른쪽으로 0.5mm 이동")
+        btn_all_r.clicked.connect(lambda: self._nudge_all(0.5))
+        row2.addWidget(btn_all_r)
+
+        row2.addStretch(1)
+        lay.addLayout(row2)
+
+        # Strip Canvas inside horizontal scroll area
+        self._strip_canvas = StripCanvasWidget()
+        self._strip_canvas.frameSelected.connect(self._on_canvas_frame_selected)
+        self._strip_canvas.framesChanged.connect(self._refresh_frame_list)
+        self._strip_canvas.deleteRequested.connect(self._on_del_frame_clicked)
+        self._strip_canvas.zoomChanged.connect(self._on_strip_zoom_changed)
+        self._strip_canvas.maxLengthExceeded.connect(self._on_max_frame_length_exceeded)
+
+        self._strip_scroll = QScrollArea()
+        self._strip_scroll.setWidgetResizable(True)
+        self._strip_scroll.setFrameShape(QFrame.NoFrame)
+        self._strip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._strip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._strip_scroll.setWidget(self._strip_canvas)
+        lay.addWidget(self._strip_scroll, stretch=3)
+
+        # Bottom Guide + Frame Checklist
+        bottom_box = QGroupBox("프레임 목록 (클릭하여 선택 · 우클릭 또는 체크박스로 스캔 포함/제외)")
+        b_lay = QVBoxLayout(bottom_box)
+        self._frame_list = QListWidget()
+        self._frame_list.setMaximumHeight(160)
+        self._frame_list.itemClicked.connect(self._on_list_item_clicked)
+        self._frame_list.itemChanged.connect(self._on_list_item_changed)
+        b_lay.addWidget(self._frame_list)
+        lay.addWidget(bottom_box, stretch=1)
+        return tab
+
+    def _build_develop_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QHBoxLayout(tab)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(10)
+
+        # Left side: View controls + Preview image
+        left_col = QVBoxLayout()
+        top_bar = QHBoxLayout()
+        top_bar.addWidget(QLabel("프레임:"))
+        self._combo_dev_frame = QComboBox()
+        self._combo_dev_frame.setMinimumWidth(130)
+        self._combo_dev_frame.currentIndexChanged.connect(self._on_dev_frame_changed)
+        top_bar.addWidget(self._combo_dev_frame)
+
+        top_bar.addSpacing(6)
+        top_bar.addWidget(QLabel("채널:"))
+        self._combo_view_mode = QComboBox()
+        self._combo_view_mode.setMinimumWidth(150)
+        self._combo_view_mode.addItems(["결과 (반전 + IR 보정)", "원본 네거티브", "IR 먼지 마스크"])
+        self._combo_view_mode.currentIndexChanged.connect(lambda _: self._update_develop_preview())
+        top_bar.addWidget(self._combo_view_mode)
+
+        self._btn_zoom_100 = QPushButton("100% 원본")
+        self._btn_zoom_100.setCheckable(True)
+        self._btn_zoom_100.setToolTip("1:1 픽셀 등배로 그레인 및 초점을 확인합니다.")
+        self._btn_zoom_100.toggled.connect(lambda _: self._apply_dev_preview_pixmap())
+        top_bar.addWidget(self._btn_zoom_100)
+
+        self._btn_compare_orig = QPushButton("원본 비교")
+        self._btn_compare_orig.setCheckable(True)
+        self._btn_compare_orig.setToolTip("누르고 있는 동안 기본 현상 상태(보정 OFF)를 비교합니다.")
+        self._btn_compare_orig.toggled.connect(lambda _: self._update_develop_preview())
+        top_bar.addWidget(self._btn_compare_orig)
+
+        self._lbl_dev_meta = QLabel("스캔된 프레임이 없습니다.")
+        self._lbl_dev_meta.setStyleSheet("color: #94a3b8; margin-left: 6px;")
+        top_bar.addWidget(self._lbl_dev_meta, stretch=1)
+
+        self._lbl_dev_cursor = QLabel("좌표: -")
+        self._lbl_dev_cursor.setMinimumWidth(160)
+        self._lbl_dev_cursor.setAlignment(Qt.AlignCenter)
+        self._lbl_dev_cursor.setStyleSheet(
+            "color: #38bdf8; font-family: Consolas, monospace; padding: 2px 8px; "
+            "background-color: #101318; border: 1px solid #2b3240; border-radius: 4px;"
+        )
+        top_bar.addWidget(self._lbl_dev_cursor)
+        left_col.addLayout(top_bar)
+
+        self._preview_scroll = QScrollArea()
+        self._preview_scroll.setWidgetResizable(True)
+        self._preview_label = ImagePreviewLabel(
+            "Tab 1에서 프레임을 선택하고 '선택 프레임 스캔' 또는 '일괄 스캔'을 실행하세요."
+        )
+        self._preview_label.setAlignment(Qt.AlignCenter)
+        self._preview_label.setStyleSheet("background-color: #101318; color: #7d8798; border-radius: 6px;")
+        self._preview_label.mouseHovered.connect(self._on_dev_image_hovered)
+        self._preview_label.mouseLeft.connect(self._on_dev_image_left)
+        self._preview_scroll.setWidget(self._preview_label)
+        left_col.addWidget(self._preview_scroll, stretch=1)
+        lay.addLayout(left_col, stretch=1)
+
+        # Right side: Develop Sliders (scrollable so Histogram stays unclipped)
+        dev_box = QGroupBox("필름 현상 && IR 먼지 보정")
+        dev_box.setFixedWidth(308)
+        box_lay = QVBoxLayout(dev_box)
+        box_lay.setContentsMargins(4, 6, 4, 6)
+
+        dev_scroll = QScrollArea()
+        dev_scroll.setWidgetResizable(True)
+        dev_scroll.setFrameShape(QFrame.NoFrame)
+        dev_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        dev_inner = QWidget()
+        form = QVBoxLayout(dev_inner)
+        form.setContentsMargins(4, 2, 4, 4)
+        form.setSpacing(4)
+
+        fl = QFormLayout()
+        fl.setVerticalSpacing(4)
+        self._combo_film_type = QComboBox()
+        self._combo_film_type.addItem("컬러 네거티브 (C-41)", "color_negative")
+        self._combo_film_type.addItem("흑백 네거티브 (B&W)", "bw_negative")
+        self._combo_film_type.addItem("슬라이드 (Positive)", "slide_positive")
+        self._combo_film_type.currentIndexChanged.connect(
+            lambda _: self._on_film_type_changed(self._combo_film_type)
+        )
+        fl.addRow("필름 종류:", self._combo_film_type)
+
+        self._sld_ev, self._lbl_ev = self._make_slider(-250, 250, 0, fl, "노출 (EV):", debounced=True)
+        self._sld_con, self._lbl_con = self._make_slider(50, 180, 100, fl, "대비:", debounced=True)
+        self._sld_bclip, self._lbl_bclip = self._make_slider(0, 30, 1, fl, "암부 클립:", debounced=True, label_text="0.1%")
+        self._sld_wclip, self._lbl_wclip = self._make_slider(0, 30, 1, fl, "명부 클립:", debounced=True, label_text="0.1%")
+        self._sld_temp, self._lbl_temp = self._make_slider(-100, 100, 0, fl, "색온도:", debounced=True)
+        self._sld_tint, self._lbl_tint = self._make_slider(-100, 100, 0, fl, "틴트:", debounced=True)
+        self._sld_sat, self._lbl_sat = self._make_slider(0, 180, 92, fl, "채도:", debounced=True)
+        self._sld_sharp, self._lbl_sharp = self._make_slider(0, 150, 20, fl, "선명도:", debounced=True)
+
+        self._chk_ir_remove = QCheckBox("IR 먼지/스크래치 자동 복구")
+        self._chk_ir_remove.setChecked(True)
+        self._chk_ir_remove.toggled.connect(self._on_dev_param_changed)
+        fl.addRow(self._chk_ir_remove)
+
+        self._sld_ir_sens, self._lbl_ir_sens = self._make_slider(10, 100, 55, fl, "IR 민감도:", debounced=True)
+
+        self._combo_rot = QComboBox()
+        for deg in (0, 90, 180, 270):
+            self._combo_rot.addItem(f"{deg}°", deg)
+        self._combo_rot.currentIndexChanged.connect(self._on_dev_param_changed)
+        fl.addRow("회전:", self._combo_rot)
+
+        self._chk_flip = QCheckBox("좌우 반전 (에멀젼 방향 교정)")
+        self._chk_flip.toggled.connect(self._on_dev_param_changed)
+        fl.addRow(self._chk_flip)
+
+        form.addLayout(fl)
+
+        btn_apply_all = QPushButton("이 보정값을 모든 프레임에 적용")
+        btn_apply_all.clicked.connect(self._on_apply_params_all)
+        form.addWidget(btn_apply_all)
+
+        btn_save_cur = QPushButton("현재 프레임 즉시 파일 저장")
+        btn_save_cur.setObjectName("primaryBtn")
+        btn_save_cur.clicked.connect(self._on_save_current_frame)
+        form.addWidget(btn_save_cur)
+
+        btn_save_all = QPushButton("스캔된 전체 프레임 일괄 저장")
+        btn_save_all.clicked.connect(self._on_save_all_frames)
+        form.addWidget(btn_save_all)
+
+        btn_reset = QPushButton("보정값 초기화")
+        btn_reset.clicked.connect(self._on_reset_params)
+        form.addWidget(btn_reset)
+
+        hist_lbl = QLabel("히스토그램")
+        hist_lbl.setStyleSheet("color: #93c5fd; font-weight: bold; margin-top: 4px;")
+        form.addWidget(hist_lbl)
+        self._histogram = HistogramWidget()
+        form.addWidget(self._histogram)
+        form.addStretch(1)
+
+        dev_scroll.setWidget(dev_inner)
+        box_lay.addWidget(dev_scroll)
+        lay.addWidget(dev_box)
+        return tab
+
+    def _make_slider(
+        self,
+        vmin: int,
+        vmax: int,
+        vdef: int,
+        form: QFormLayout,
+        title: str,
+        debounced: bool = False,
+        label_text: Optional[str] = None,
+    ) -> tuple[QSlider, QLabel]:
+        row = QHBoxLayout()
+        sld = QSlider(Qt.Horizontal)
+        sld.setRange(vmin, vmax)
+        sld.setValue(vdef)
+        init_txt = label_text if label_text is not None else (f"{vdef / 100.0:+.2f}" if vmin < 0 else f"{vdef / 100.0:.2f}")
+        lbl = QLabel(init_txt)
+        lbl.setFixedWidth(44)
+        lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        if debounced:
+            sld.valueChanged.connect(lambda _: self._on_dev_slider_moved())
+        else:
+            sld.valueChanged.connect(lambda _: self._on_dev_param_changed())
+        row.addWidget(sld, stretch=1)
+        row.addWidget(lbl)
+        form.addRow(title, row)
+        return sld, lbl
+
+    def _build_right_panel(self) -> QWidget:
+        panel = QWidget()
+        panel.setMinimumWidth(300)
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(6, 0, 0, 0)
+        lay.setSpacing(8)
+
+        # Scan Options
+        g_scan = QGroupBox("고해상도 스캔 설정")
+        f_scan = QFormLayout(g_scan)
+        self._combo_film_type_main = QComboBox()
+        self._combo_film_type_main.addItem("컬러 네거티브 (C-41)", "color_negative")
+        self._combo_film_type_main.addItem("흑백 네거티브 (B&W)", "bw_negative")
+        self._combo_film_type_main.addItem("슬라이드 (Positive)", "slide_positive")
+        self._combo_film_type_main.currentIndexChanged.connect(
+            lambda _: self._on_film_type_changed(self._combo_film_type_main)
+        )
+        f_scan.addRow("필름 종류:", self._combo_film_type_main)
+
+        self._combo_dpi = QComboBox()
+        for dpi in (400, 500, 666, 800, 1000, 1333, 2000, 4000):
+            tag = f"{dpi} DPI" + (" (최대 광학)" if dpi == 4000 else "")
+            self._combo_dpi.addItem(tag, dpi)
+        default_dpi_idx = self._combo_dpi.findData(2000)
+        if default_dpi_idx >= 0:
+            self._combo_dpi.setCurrentIndex(default_dpi_idx)
+        f_scan.addRow("해상도:", self._combo_dpi)
+
+        self._combo_depth = QComboBox()
+        self._combo_depth.addItem("14-bit (16-bit 출력 권장)", 14)
+        self._combo_depth.addItem("8-bit (빠른 저장)", 8)
+        f_scan.addRow("색 깊이:", self._combo_depth)
+
+        self._combo_multisampling = QComboBox()
+        for ms_val, ms_label in [
+            (1, "1x (끔)"),
+            (2, "2x"),
+            (4, "4x"),
+            (8, "8x"),
+            (16, "16x"),
+        ]:
+            self._combo_multisampling.addItem(ms_label, ms_val)
+        self._combo_multisampling.currentIndexChanged.connect(self._on_multisampling_changed)
+        f_scan.addRow("멀티샘플링:", self._combo_multisampling)
+
+        self._chk_ir_scan = QCheckBox("IR 적외선 동시 스캔 (컬러 전용 · 흑백 해제)")
+        self._chk_ir_scan.setToolTip("일반 은염 흑백(B&W) 필름은 적외선을 차단하므로 흑백 스캔 시에는 체크 해제를 권장합니다.")
+        self._chk_ir_scan.setChecked(True)
+        f_scan.addRow(self._chk_ir_scan)
+
+        self._chk_af = QCheckBox("프레임별 오토포커스 (AF)")
+        self._chk_af.setToolTip("4000 DPI 광학 선명도를 위해 각 프레임 중앙에 자동 초점을 맞춥니다 (권장 ON).")
+        self._chk_af.setChecked(True)
+        f_scan.addRow(self._chk_af)
+        lay.addWidget(g_scan)
+
+        # Export Options
+        g_out = QGroupBox("자동 저장 설정")
+        v_out = QVBoxLayout(g_out)
+        dir_row = QHBoxLayout()
+        self._edit_out_dir = QLineEdit(self._output_dir)
+        dir_row.addWidget(self._edit_out_dir, stretch=1)
+        btn_browse = QPushButton("폴더...")
+        btn_browse.clicked.connect(self._on_browse_dir)
+        dir_row.addWidget(btn_browse)
+        btn_open_dir = QPushButton("열기")
+        btn_open_dir.setToolTip("저장 폴더를 Windows 탐색기로 엽니다.")
+        btn_open_dir.clicked.connect(self._on_open_output_dir)
+        dir_row.addWidget(btn_open_dir)
+        v_out.addLayout(dir_row)
+
+        f_out = QFormLayout()
+        self._edit_prefix = QLineEdit("film_roll")
+        f_out.addRow("파일 접두사:", self._edit_prefix)
+
+        self._spin_start_num = QSpinBox()
+        self._spin_start_num.setRange(1, 99999)
+        self._spin_start_num.setValue(1)
+        self._spin_start_num.setToolTip("F1 저장 시 시작할 파일 번호 (예: 7 -> _F07부터 저장)")
+        self._spin_start_num.valueChanged.connect(self._on_start_num_changed)
+        f_out.addRow("시작 번호:", self._spin_start_num)
+
+        self._combo_format = QComboBox()
+        self._combo_format.addItem("16-bit TIFF + 고화질 JPG", "both")
+        self._combo_format.addItem("16-bit TIFF (.tif)", "tif")
+        self._combo_format.addItem("고화질 JPEG (.jpg)", "jpg")
+        self._combo_format.currentIndexChanged.connect(self._update_jpg_quality_enabled)
+        f_out.addRow("저장 포맷:", self._combo_format)
+
+        self._spin_jpg_quality = QSpinBox()
+        self._spin_jpg_quality.setRange(1, 100)
+        self._spin_jpg_quality.setSingleStep(5)
+        self._spin_jpg_quality.setValue(100)
+        self._spin_jpg_quality.setSuffix("%")
+        self._spin_jpg_quality.setToolTip("JPEG 저장 화질 (1~100%, 기본 100% · 높을수록 압축률이 낮고 원본에 가까움)")
+        f_out.addRow("JPG 화질:", self._spin_jpg_quality)
+        self._update_jpg_quality_enabled()
+        v_out.addLayout(f_out)
+
+        self._chk_auto_save = QCheckBox("스캔 완료 즉시 자동 파일 저장")
+        self._chk_auto_save.setChecked(True)
+        v_out.addWidget(self._chk_auto_save)
+
+        self._chk_prevent_overwrite = QCheckBox("기존 파일 덮어쓰기 방지 (자동 번호)")
+        self._chk_prevent_overwrite.setChecked(True)
+        v_out.addWidget(self._chk_prevent_overwrite)
+
+        self._chk_dump_raw_ir = QCheckBox("진단용 Raw RGB+IR 덤프 저장 (raw_ir_dump 폴더)")
+        self._chk_dump_raw_ir.setChecked(False)
+        self._chk_dump_raw_ir.setToolTip(
+            "체크 시 현상 전 16-bit Raw RGB/IR TIFF, 현재 IR 마스크 PNG, 메타데이터 JSON을 "
+            "<저장폴더>/raw_ir_dump/에 함께 저장합니다 (오프라인 IR 복원 튜닝용)."
+        )
+        v_out.addWidget(self._chk_dump_raw_ir)
+        lay.addWidget(g_out)
+
+        # Run Buttons & Progress
+        g_run = QGroupBox("작업 실행")
+        v_run = QVBoxLayout(g_run)
+        v_run.setSpacing(5)
+        self._btn_preview_single = QPushButton("선택 프레임 빠른 프리뷰 (미저장)")
+        self._btn_preview_single.setToolTip(
+            "파일을 저장하지 않고 본스캔 좌표계(400 DPI · AF/AE/IR 생략)로 선택 컷의 실제 구도를 빠르게 확인합니다."
+        )
+        self._btn_preview_single.clicked.connect(self._on_preview_single_clicked)
+        v_run.addWidget(self._btn_preview_single)
+
+        self._btn_scan_single = QPushButton("선택한 프레임 1컷 스캔")
+        self._btn_scan_single.clicked.connect(self._on_scan_single_clicked)
+        v_run.addWidget(self._btn_scan_single)
+
+        self._btn_scan_batch = QPushButton("체크된 전체 프레임 일괄 스캔")
+        self._btn_scan_batch.setObjectName("accentBtn")
+        self._btn_scan_batch.clicked.connect(self._on_scan_batch_clicked)
+        v_run.addWidget(self._btn_scan_batch)
+
+        self._btn_cancel = QPushButton("작업 중단")
+        self._btn_cancel.setObjectName("dangerBtn")
+        self._btn_cancel.setEnabled(False)
+        self._btn_cancel.clicked.connect(self._on_cancel_clicked)
+        v_run.addWidget(self._btn_cancel)
+
+        self._chk_auto_eject = QCheckBox("일괄 스캔 완료 후 필름 자동 배출")
+        self._chk_auto_eject.setChecked(False)
+        v_run.addWidget(self._chk_auto_eject)
+
+        self._chk_sound_alert = QCheckBox("작업 완료 알림음")
+        self._chk_sound_alert.setChecked(True)
+        v_run.addWidget(self._chk_sound_alert)
+
+        self._progress = QProgressBar()
+        self._progress.setValue(0)
+        v_run.addWidget(self._progress)
+
+        self._lbl_progress = QLabel("대기 중")
+        self._lbl_progress.setStyleSheet("color: #93c5fd;")
+        v_run.addWidget(self._lbl_progress)
+        lay.addWidget(g_run)
+
+        # Log Console
+        g_log = QGroupBox("작업 로그")
+        v_log = QVBoxLayout(g_log)
+        self._log_box = QPlainTextEdit()
+        self._log_box.setReadOnly(True)
+        self._log_box.setFont(QFont("Consolas", 9))
+        v_log.addWidget(self._log_box)
+        lay.addWidget(g_log, stretch=1)
+
+        return panel
+
+    # --- Helpers & Logging ---
+
+    def _active_scanner(self):
+        return self.sim_scanner if self._simulation_mode else self.real_scanner
+
+    def _log(self, msg: str) -> None:
+        self._log_box.appendPlainText(msg)
+
+    def _set_busy(self, busy: bool) -> None:
+        self._is_busy = busy
+        for w in (
+            self._combo_scanner,
+            self._btn_refresh_devs,
+            self._btn_connect,
+            self._btn_diag,
+            self._btn_eject,
+            self._btn_scan_strip,
+            self._chk_auto_y_cal,
+            self._spin_y_offset,
+            self._btn_preview_single,
+            self._btn_scan_single,
+            self._btn_scan_batch,
+            self._chk_sim,
+        ):
+            w.setEnabled(not busy)
+        self._btn_cancel.setEnabled(busy)
+        if busy:
+            self._combo_multisampling.setEnabled(False)
+        else:
+            self._update_multisampling_ui()
+
+    def _on_multisampling_changed(self) -> None:
+        if self._updating_controls or not self._combo_multisampling.isEnabled():
+            return
+        val = int(self._combo_multisampling.currentData() or 1)
+        if val in (1, 2, 4, 8, 16):
+            self._saved_multisampling = val
+
+    def _update_multisampling_ui(self) -> None:
+        supported = bool(getattr(self._active_scanner(), "supports_multisampling", False))
+        self._combo_multisampling.blockSignals(True)
+        try:
+            if supported:
+                idx = self._combo_multisampling.findData(self._saved_multisampling)
+                self._combo_multisampling.setCurrentIndex(idx if idx >= 0 else 0)
+                self._combo_multisampling.setEnabled(not self._is_busy)
+                self._combo_multisampling.setToolTip(
+                    "동일 영역을 여러 번 스캔해 평균화하여 암부 노이즈를 줄입니다 (LS-4000 ED 전용 · 프리뷰는 1x 유지)."
+                )
+            else:
+                idx_1x = self._combo_multisampling.findData(1)
+                if idx_1x >= 0:
+                    self._combo_multisampling.setCurrentIndex(idx_1x)
+                self._combo_multisampling.setEnabled(False)
+                self._combo_multisampling.setToolTip(
+                    "LS-4000 ED 전용 기능입니다. 현재 장치에서는 1x로 고정됩니다."
+                )
+        finally:
+            self._combo_multisampling.blockSignals(False)
+
+    def _max_single_pass_mm(self) -> float:
+        return float(
+            getattr(self._active_scanner(), "max_single_pass_mm", CoolscanScanner.MAX_SINGLE_PASS_MM)
+        )
+
+    def _start_worker(self, action: str, frames: Optional[list[FrameBox]] = None, cfg: Optional[dict] = None) -> None:
+        if self._close_pending:
+            return
+        if self._worker and self._worker.isRunning():
+            QMessageBox.information(self, "작업 중", "현재 스캐너 작업이 진행 중입니다.")
+            return
+        self._poll_timer.stop()
+        if self._poll_worker and self._poll_worker.isRunning():
+            self._poll_worker.wait(1500)
+        if action != "scan_frames":
+            self._last_task_is_batch = False
+        else:
+            self._current_batch_start_num = int(self._spin_start_num.value())
+            self._session_scan_success_count = 0
+        self._task_start_t = time.monotonic()
+        self._set_busy(True)
+        self._progress.setValue(0)
+        self._worker = ScanWorker(
+            self._active_scanner(),
+            action,
+            frames=frames,
+            scan_cfg=cfg,
+            usb_lock=self._usb_lock,
+            parent=self,
+        )
+        self._worker.progressChanged.connect(self._on_worker_progress)
+        self._worker.diagnosticsReady.connect(self._on_diagnostics_ready)
+        self._worker.stripReady.connect(self._on_strip_ready)
+        self._worker.yOffsetCalibrated.connect(self._on_y_offset_calibrated)
+        self._worker.frameScanned.connect(self._on_frame_scanned)
+        self._worker.framePreviewed.connect(self._on_frame_previewed)
+        self._worker.finishedTask.connect(self._on_worker_finished)
+        self._worker.cancelFailed.connect(self._log)
+        self._worker.start()
+
+    # --- Toolbar & Connection Handlers ---
+
+    def _refresh_scanner_list(self, preserve_selection: bool = True, bind: bool = True) -> None:
+        prev_data = self._combo_scanner.currentData() if preserve_selection else None
+        prev_path = prev_data.device_path if isinstance(prev_data, DeviceSummary) else None
+
+        devices = discover_all_scanners()
+        self._combo_scanner.blockSignals(True)
+        self._combo_scanner.clear()
+        if devices:
+            for dev in devices:
+                self._combo_scanner.addItem(dev.display_label(), dev)
+            if prev_path:
+                for i in range(self._combo_scanner.count()):
+                    d = self._combo_scanner.itemData(i)
+                    if isinstance(d, DeviceSummary) and d.device_path.lower() == prev_path.lower():
+                        self._combo_scanner.setCurrentIndex(i)
+                        break
+        else:
+            self._combo_scanner.addItem("연결된 스캐너 없음 (자동 탐색)", None)
+        self._combo_scanner.blockSignals(False)
+
+        if bind:
+            cur_data = self._combo_scanner.currentData()
+            cur_path = cur_data.device_path if isinstance(cur_data, DeviceSummary) else None
+            if not preserve_selection or cur_path != prev_path:
+                self._bind_selected_scanner()
+
+    def _bind_selected_scanner(self) -> None:
+        was_polling = self._poll_timer.isActive()
+        self._poll_timer.stop()
+        if self._poll_worker and self._poll_worker.isRunning():
+            self._poll_worker.wait(1500)
+
+        summary = self._combo_scanner.currentData()
+        with self._usb_lock:
+            try:
+                self.real_scanner.close()
+            except Exception:
+                pass
+            if isinstance(summary, DeviceSummary):
+                self.real_scanner = CoolscanScanner(create_transport(summary=summary))
+            else:
+                self.real_scanner = CoolscanScanner()
+
+        self._last_film_ready = None
+        self._pending_auto_preview = False
+        self._connected_product = ""
+        self._connected_adapter = "SA-21"
+        self._strip_canvas.set_max_length_mm(self._max_single_pass_mm())
+        self._sync_y_offset_ui_for_scanner()
+        self._update_multisampling_ui()
+        if was_polling and self._enable_film_watch:
+            self._poll_timer.start()
+
+    def _on_scanner_selected(self) -> None:
+        if self._worker and self._worker.isRunning():
+            return
+        self._bind_selected_scanner()
+        summary = self._combo_scanner.currentData()
+        if isinstance(summary, DeviceSummary):
+            self._log(f"[스캐너 선택] {summary.display_label()}")
+        if not self._simulation_mode:
+            self._on_connect_clicked()
+
+    def _set_status_indicator(self, state_text: str, dot_color: str, tooltip: str = "") -> None:
+        self._status_badge.setText(f"<span style='color:{dot_color};'>●</span> {state_text}")
+        self._status_badge.setToolTip(tooltip)
+
+    def _on_sim_toggled(self, checked: bool) -> None:
+        self._simulation_mode = checked
+        self._last_film_ready = None
+        self._pending_auto_preview = False
+        self._connected_product = ""
+        self._connected_adapter = "SA-21"
+        self._active_scanner().clear_exposure_cache()
+        self._strip_canvas.set_max_length_mm(self._max_single_pass_mm())
+        self._sync_y_offset_ui_for_scanner()
+        self._update_multisampling_ui()
+        if checked:
+            self._set_status_indicator("시뮬레이션", "#22c55e", "시뮬레이션 모드 준비됨 (6컷 C-41 가상 필름)")
+            self._log("[모드 전환] 시뮬레이션 스캐너 활성화 (6컷 C-41 가상 필름)")
+        else:
+            self._set_status_indicator("미연결", "#64748b", "실기기 모드 (스캐너 미연결)")
+            self._log("[모드 전환] 실기기 모드 (USB / FireWire)")
+
+    def _on_startup_auto_connect(self) -> None:
+        if self._simulation_mode or (self._worker and self._worker.isRunning()):
+            return
+        self._silent_diag_failure = True
+        self._log("시작 시 스캐너 자동 연결 확인 중...")
+        self._start_worker("diagnostics")
+
+    def _on_connect_clicked(self) -> None:
+        if not self._simulation_mode:
+            self._refresh_scanner_list(preserve_selection=True, bind=True)
+        self._silent_diag_failure = False
+        self._log("스캐너 연결 및 상태 확인 시작...")
+        self._start_worker("diagnostics")
+
+    def _on_diag_clicked(self) -> None:
+        self._silent_diag_failure = False
+        self._log("SA-21 정밀 진단 실행...")
+        self._start_worker("diagnostics")
+
+    def _on_eject_clicked(self) -> None:
+        self._log("SA-21 필름 배출 요청...")
+        self._start_worker("eject")
+
+    def _update_status_badge(self, product: str, adapter_model: str, ready_sense) -> None:
+        film_txt = "필름 있음" if ready_sense.is_ok else "필름 없음"
+        mode_txt = "시뮬레이션" if self._simulation_mode else "연결됨"
+        dot_color = "#22c55e" if ready_sense.is_ok else "#f59e0b"
+        detail = ready_sense.summary_ko() if not ready_sense.is_ok else "필름 준비됨"
+        self._set_status_indicator(
+            f"{mode_txt} · {film_txt}",
+            dot_color,
+            f"{product} · {adapter_model} ({detail})",
+        )
+
+    def _clear_film_session_state(self) -> None:
+        self._raw_strip_result = None
+        self._strip_len_mm = 232.0
+        self._strip_height_mm = round(float(getattr(self._active_scanner(), "max_x_mm", 25.06)), 2)
+        self._strip_canvas.set_strip_image(
+            None,
+            length_mm=self._strip_len_mm,
+            height_mm=self._strip_height_mm,
+        )
+        self._scanned_frames.clear()
+        self._preview_only_frames.clear()
+        self._frame_scan_gen.clear()
+        self._frame_start_nums.clear()
+        self._session_scan_success_count = 0
+        self._preview_gen += 1
+        self._preview_worker.clear_pending()
+        self._preview_proxies.clear()
+        self._ir_proxy_cache.clear()
+        self._ir_analysis_cache.clear()
+        self._frame_params.clear()
+        self._last_dev_pixmap = None
+        self._preview_label.set_source_size(0, 0)
+        self._preview_label.setPixmap(QPixmap())
+        self._preview_label.setText("Tab 1에서 프레임을 선택하고 '선택 프레임 스캔' 또는 '일괄 스캔'을 실행하세요.")
+        self._lbl_dev_meta.setText("스캔된 프레임이 없습니다.")
+        self._lbl_dev_cursor.setText("좌표: -")
+        self._histogram.set_image(None)
+        self._refresh_dev_frame_combo()
+        self._refresh_frame_list()
+
+    def _handle_film_state(self, film_ready: bool, media_changed: bool, from_diagnostics: bool) -> None:
+        prev_ready = self._last_film_ready
+        if prev_ready is True and not film_ready:
+            self._active_scanner().clear_exposure_cache()
+            self._last_film_ready = False
+            self._log("[상태 변경] SA-21 필름이 배출(제거)되었습니다.")
+            return
+
+        is_new_insert = film_ready and (
+            (prev_ready is False) or media_changed or (prev_ready is None and self._raw_strip_result is None)
+        )
+        self._last_film_ready = film_ready
+
+        if not is_new_insert:
+            return
+
+        if (prev_ready is False) or media_changed:
+            self._active_scanner().clear_exposure_cache()
+            self._clear_film_session_state()
+
+        if self._chk_auto_preview.isChecked():
+            if from_diagnostics:
+                self._pending_auto_preview = True
+            elif not (self._worker and self._worker.isRunning()):
+                self._log("[자동 감지] SA-21 필름 인식 → 통스트립 자동 프리뷰 시작 (100 DPI)")
+                self._on_scan_strip_clicked()
+
+    def _on_poll_timer_tick(self) -> None:
+        if self._close_pending or not self._enable_film_watch:
+            return
+        if self._worker and self._worker.isRunning():
+            return
+        if self._poll_worker and self._poll_worker.isRunning():
+            return
+        self._poll_worker = FilmPollWorker(self._active_scanner(), self._usb_lock, parent=self)
+        self._poll_worker.polled.connect(self._on_film_polled)
+        self._poll_worker.cancelFailed.connect(self._log)
+        self._poll_worker.start()
+
+    def _on_film_polled(
+        self, film_ready: bool, media_changed: bool, sense: object, error: object
+    ) -> None:
+        if self._worker and self._worker.isRunning():
+            return
+        if error is not None or sense is None:
+            if isinstance(error, TransportError) and error.is_disconnected:
+                was_disconnected = "미연결" in self._status_badge.text()
+                self._last_film_ready = None
+                self._active_scanner().clear_exposure_cache()
+                self._set_status_indicator("미연결", "#64748b", f"스캐너 분리됨: {error}")
+                if not was_disconnected and not self._close_pending:
+                    self._log(f"[스캐너 분리 확인] {error}")
+            else:
+                if not self._close_pending:
+                    self._log(f"[상태 확인 오류] {error or '센스 응답이 없습니다.'}")
+                    self._set_status_indicator(
+                        "상태 오류",
+                        "#f59e0b",
+                        f"스캐너 상태 확인 오류 (연결 미확정): {error or '센스 응답이 없습니다.'}",
+                    )
+            return
+
+        scanner = self._active_scanner()
+        product = self._connected_product or scanner.display_model_name()
+        adapter = self._connected_adapter or scanner.display_adapter_name()
+        self._update_status_badge(product, adapter, sense)
+        self._handle_film_state(film_ready=film_ready, media_changed=media_changed, from_diagnostics=False)
+
+    def _on_diagnostics_ready(self, snap: DiagnosticSnapshot) -> None:
+        self._silent_diag_failure = False
+        self._connected_product = snap.identity.product or snap.usb.product_code or snap.usb.model_name
+        self._connected_adapter = snap.adapter.model or "SA-21"
+        self._strip_height_mm = round(float(getattr(self._active_scanner(), "max_x_mm", 25.06)), 2)
+        self._strip_canvas.set_max_length_mm(self._max_single_pass_mm())
+        tur_txt = "필름 준비됨" if snap.ready_sense.is_ok else snap.ready_sense.summary_ko()
+        self._update_status_badge(self._connected_product, self._connected_adapter, snap.ready_sense)
+        self._sync_y_offset_ui_for_scanner()
+        self._update_multisampling_ui()
+        self._log(
+            f"[진단 결과] 버스={snap.usb.bus_type.upper()} ({snap.usb.device_path}) | "
+            f"기기={snap.identity.product} fw={snap.identity.revision} | "
+            f"어댑터={snap.adapter.description_ko} | 상태={tur_txt}"
+        )
+        self._handle_film_state(film_ready=snap.ready_sense.is_ok, media_changed=False, from_diagnostics=True)
+
+    # --- Strip Framing Controls ---
+
+    def _apply_preset(self, count: int, reset_offset: bool = False) -> None:
+        if reset_offset:
+            start = 2.5 if count <= 6 else 2.0
+            self._spin_offset.setValue(start)
+        else:
+            start = self._spin_offset.value()
+
+        if count == 6:
+            pitch, flen = 38.0, 37.84
+        elif count == 4:
+            pitch, flen = 38.0, 37.84
+        else:
+            pitch, flen = 19.0, 17.5
+
+        self._spin_pitch.setValue(pitch)
+        self._spin_flen.setValue(flen)
+        full_h = round(self._strip_height_mm, 2)
+        boxes: list[FrameBox] = []
+        for i in range(count):
+            y0 = round(start + i * pitch, 2)
+            if y0 + flen > self._strip_len_mm:
+                break
+            boxes.append(FrameBox(index=i + 1, y_mm=y0, length_mm=flen, x_mm=0.0, height_mm=full_h, enabled=True))
+        self._strip_canvas.set_frames(boxes, select_idx=0 if boxes else -1)
+
+    def _on_flen_changed(self, value: float) -> None:
+        if self._updating_controls:
+            return
+        max_mm = self._max_single_pass_mm()
+        if value > max_mm + 1e-6:
+            self._spin_flen.blockSignals(True)
+            self._spin_flen.setValue(max_mm)
+            self._spin_flen.blockSignals(False)
+            self._on_max_frame_length_exceeded(max_mm)
+
+    def _on_max_frame_length_exceeded(self, limit_mm: float) -> None:
+        QMessageBox.warning(
+            self,
+            "스캔 길이 제한",
+            f"단일 패스 최대 스캔 길이는 {limit_mm:.2f} mm입니다.\n"
+            f"{limit_mm:.2f} mm를 초과하는 영역은 스캔할 수 없어 {limit_mm:.2f} mm까지만 선택할 수 있습니다.",
+        )
+
+    def _on_relayout_clicked(self) -> None:
+        start = self._spin_offset.value()
+        pitch = self._spin_pitch.value()
+        flen = min(self._spin_flen.value(), self._max_single_pass_mm())
+        count = max(1, len(self._strip_canvas.frames))
+        full_h = round(self._strip_height_mm, 2)
+        boxes: list[FrameBox] = []
+        for i in range(count):
+            y0 = round(start + i * pitch, 2)
+            if y0 + flen > self._strip_len_mm:
+                break
+            enabled = self._strip_canvas.frames[i].enabled if i < len(self._strip_canvas.frames) else True
+            boxes.append(FrameBox(index=i + 1, y_mm=y0, length_mm=flen, x_mm=0.0, height_mm=full_h, enabled=enabled))
+        self._strip_canvas.set_frames(boxes, select_idx=0 if boxes else -1)
+
+    def _on_add_frame_clicked(self) -> None:
+        frames = list(self._strip_canvas.frames)
+        flen = min(self._spin_flen.value(), self._max_single_pass_mm())
+        if frames:
+            last = frames[-1]
+            ny = min(self._strip_len_mm - flen, last.y_mm + self._spin_pitch.value())
+        else:
+            ny = self._spin_offset.value()
+        frames.append(
+            FrameBox(
+                index=len(frames) + 1,
+                y_mm=round(max(0.0, ny), 2),
+                length_mm=flen,
+                x_mm=0.0,
+                height_mm=round(self._strip_height_mm, 2),
+                enabled=True,
+            )
+        )
+        self._strip_canvas.set_frames(frames, select_idx=len(frames) - 1)
+
+    def _on_del_frame_clicked(self) -> None:
+        idx = self._strip_canvas.selected_idx
+        frames = list(self._strip_canvas.frames)
+        if 0 <= idx < len(frames):
+            frames.pop(idx)
+            next_sel = min(idx, len(frames) - 1)
+            self._strip_canvas.set_frames(frames, select_idx=next_sel)
+
+    def _nudge_selected(self, delta_mm: float) -> None:
+        idx = self._strip_canvas.selected_idx
+        frames = list(self._strip_canvas.frames)
+        if 0 <= idx < len(frames):
+            f = frames[idx]
+            f.y_mm = round(min(max(0.0, f.y_mm + delta_mm), self._strip_len_mm - f.length_mm), 2)
+            self._strip_canvas.update()
+            self._refresh_frame_list()
+
+    def _nudge_all(self, delta_mm: float) -> None:
+        frames = list(self._strip_canvas.frames)
+        if not frames:
+            return
+        for f in frames:
+            f.y_mm = round(min(max(0.0, f.y_mm + delta_mm), self._strip_len_mm - f.length_mm), 2)
+        self._spin_offset.setValue(round(frames[0].y_mm, 2))
+        self._strip_canvas.update()
+        self._refresh_frame_list()
+
+    def _adjust_strip_zoom(self, factor: Optional[float]) -> None:
+        vw = self._strip_scroll.viewport().width()
+        target = 1.0 if factor is None else (self._strip_canvas.zoom_level() * factor)
+        self._strip_canvas.set_zoom(target, viewport_w=vw)
+
+    def _on_strip_zoom_changed(self, zoom: float) -> None:
+        btn = getattr(self, "_btn_strip_zoom_reset", None)
+        if btn is not None:
+            btn.setText(f"{int(round(zoom * 100))}%")
+
+    def _on_auto_align_frames_clicked(self) -> None:
+        if self._raw_strip_result is None:
+            QMessageBox.information(self, "프리뷰 필요", "먼저 '통스트립 프리뷰 스캔'을 실행해 주세요.")
+            return
+        landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
+        arr = (landscape_rgb >> 8).astype(np.float32) if landscape_rgb.dtype == np.uint16 else landscape_rgb.astype(np.float32)
+        gray = (0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]) / 255.0
+        film_type = str(self._combo_film_type.currentData())
+        signal = gray if film_type == "slide_positive" else (1.0 - gray)
+        h, w = signal.shape
+        y0, y1 = int(h * 0.15), max(int(h * 0.15) + 1, int(h * 0.85))
+        prof = signal[y0:y1, :].mean(axis=0)
+        px_per_mm = w / max(1.0, float(self._strip_len_mm))
+
+        count = max(1, len(self._strip_canvas.frames))
+        flen = float(self._spin_flen.value())
+        base_pitch = float(self._spin_pitch.value())
+        pitch_candidates = [round(base_pitch + dp, 2) for dp in np.arange(-1.0, 1.01, 0.25) if 15.0 <= base_pitch + dp <= 45.0]
+        if not pitch_candidates:
+            pitch_candidates = [base_pitch]
+
+        best_score = -1e9
+        best_start = float(self._spin_offset.value())
+        best_pitch = base_pitch
+
+        for pitch in pitch_candidates:
+            for start in np.arange(0.0, 12.01, 0.25):
+                in_vals: list[float] = []
+                gap_vals: list[float] = []
+                for i in range(count):
+                    fy0 = start + i * pitch
+                    fy1 = fy0 + flen
+                    if fy1 > self._strip_len_mm:
+                        break
+                    p0 = max(0, min(w - 1, int(round((fy0 + 1.0) * px_per_mm))))
+                    p1 = max(p0 + 1, min(w, int(round((fy1 - 1.0) * px_per_mm))))
+                    in_vals.append(float(prof[p0:p1].mean()))
+                    next_start = fy0 + pitch
+                    if next_start > fy1 + 0.4 and next_start <= self._strip_len_mm:
+                        g0 = max(0, min(w - 1, int(round(fy1 * px_per_mm))))
+                        g1 = max(g0 + 1, min(w, int(round(next_start * px_per_mm))))
+                        gap_vals.append(float(prof[g0:g1].mean()))
+                if len(in_vals) < max(1, min(count, 2)) or not gap_vals:
+                    continue
+                score = float(np.mean(in_vals)) - float(np.mean(gap_vals))
+                if score > best_score:
+                    best_score = score
+                    best_start = float(start)
+                    best_pitch = float(pitch)
+
+        self._spin_offset.setValue(round(best_start, 2))
+        self._spin_pitch.setValue(round(best_pitch, 2))
+        self._on_relayout_clicked()
+        self._log(f"[자동 위치 맞춤] 시작 오프셋 {best_start:.2f} mm · 간격 피치 {best_pitch:.2f} mm 적용")
+
+    def _on_canvas_frame_selected(self, idx: int) -> None:
+        if 0 <= idx < self._frame_list.count():
+            self._frame_list.setCurrentRow(idx)
+
+    def _on_list_item_clicked(self, item: QListWidgetItem) -> None:
+        row = self._frame_list.row(item)
+        self._strip_canvas.select_frame(row)
+
+    def _on_list_item_changed(self, item: QListWidgetItem) -> None:
+        row = self._frame_list.row(item)
+        if 0 <= row < len(self._strip_canvas.frames):
+            self._strip_canvas.frames[row].enabled = item.checkState() == Qt.Checked
+            self._strip_canvas.update()
+
+    def _refresh_frame_list(self) -> None:
+        self._frame_list.blockSignals(True)
+        cur = self._strip_canvas.selected_idx
+        self._frame_list.clear()
+        for box in self._strip_canvas.frames:
+            if box.index in self._preview_only_frames:
+                status = "프리뷰"
+            elif box.index in self._scanned_frames:
+                status = "스캔됨"
+            else:
+                status = "미스캔"
+            txt = (
+                f"{box.label()}  |  위치 {box.y_mm:.1f} ~ {box.end_mm():.1f} mm  "
+                f"({box.length_mm:.1f} x {box.height_mm:.1f} mm)  [{status}]"
+            )
+            item = QListWidgetItem(txt)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if box.enabled else Qt.Unchecked)
+            self._frame_list.addItem(item)
+        if 0 <= cur < self._frame_list.count():
+            self._frame_list.setCurrentRow(cur)
+        self._frame_list.blockSignals(False)
+
+    # --- Strip Overview Render ---
+
+    def _scanner_model_key(self, scanner=None) -> str:
+        sc = scanner if scanner is not None else self._active_scanner()
+        prof = getattr(sc, "profile", None)
+        return str(getattr(prof, "model_key", "") or "LS-50")
+
+    def _sync_y_offset_ui_for_scanner(self) -> None:
+        scanner = self._active_scanner()
+        model_key = self._scanner_model_key(scanner)
+        default_val = float(scanner.default_y_offset_mm()) if hasattr(scanner, "default_y_offset_mm") else 0.0
+        val = float(self._saved_y_offsets.get(model_key, default_val))
+        if hasattr(scanner, "set_y_offset_mm"):
+            scanner.set_y_offset_mm(val)
+        if hasattr(self, "_spin_y_offset"):
+            self._spin_y_offset.blockSignals(True)
+            self._spin_y_offset.setValue(val)
+            self._spin_y_offset.blockSignals(False)
+
+    def _on_y_offset_changed(self, value: float) -> None:
+        if self._updating_controls:
+            return
+        scanner = self._active_scanner()
+        model_key = self._scanner_model_key(scanner)
+        val = float(value)
+        self._saved_y_offsets[model_key] = val
+        if hasattr(scanner, "set_y_offset_mm"):
+            scanner.set_y_offset_mm(val)
+
+    def _on_y_offset_calibrated(self, measured: object, conf: float, used_frame: int) -> None:
+        if measured is None:
+            self._log(
+                f"[자동 Y보정] 매칭 신뢰도가 낮아({conf:.2f}, F{used_frame}) 기존 오프셋 "
+                f"{self._spin_y_offset.value():+.2f} mm를 유지합니다."
+            )
+            return
+        val = float(measured)
+        scanner = self._active_scanner()
+        model_key = self._scanner_model_key(scanner)
+        self._saved_y_offsets[model_key] = val
+        if hasattr(scanner, "set_y_offset_mm"):
+            scanner.set_y_offset_mm(val)
+        self._spin_y_offset.blockSignals(True)
+        self._spin_y_offset.setValue(val)
+        self._spin_y_offset.blockSignals(False)
+        self._log(f"[자동 Y보정] {val:+.2f} mm 적용 (신뢰도 {conf:.2f}, F{used_frame} 기준)")
+
+    def _on_scan_strip_clicked(self) -> None:
+        auto_cal = self._chk_auto_y_cal.isChecked() if hasattr(self, "_chk_auto_y_cal") else False
+        if auto_cal:
+            self._log("통스트립 전체 프리뷰 + 자동 Y보정 프로브 시작 (100 DPI)...")
+        else:
+            self._log("통스트립 전체 프리뷰 스캔 시작 (100 DPI)...")
+        self._start_worker(
+            "strip_overview",
+            cfg={
+                "overview_dpi": 100,
+                "strip_length_mm": self._strip_len_mm,
+                "strip_height_mm": self._strip_height_mm,
+                "auto_y_calibrate": auto_cal,
+            },
+        )
+
+    def _on_strip_ready(self, res: ScanResult) -> None:
+        self._raw_strip_result = res
+        self._strip_len_mm = max(30.0, float(res.h_mm))
+        self._strip_height_mm = round(float(getattr(self._active_scanner(), "max_x_mm", 25.06)), 2)
+        max_len_mm = self._max_single_pass_mm()
+        clamped: list[FrameBox] = []
+        changed = False
+        for f in self._strip_canvas.frames:
+            if f.y_mm >= self._strip_len_mm - 12.0:
+                changed = True
+                continue
+            new_len = min(f.length_mm, max_len_mm, round(self._strip_len_mm - f.y_mm, 2))
+            if abs(new_len - f.length_mm) > 1e-3 or abs(f.height_mm - self._strip_height_mm) > 1e-3 or f.x_mm != 0.0:
+                changed = True
+            if new_len >= 12.0:
+                clamped.append(
+                    FrameBox(
+                        index=len(clamped) + 1,
+                        y_mm=f.y_mm,
+                        length_mm=new_len,
+                        x_mm=0.0,
+                        height_mm=self._strip_height_mm,
+                        enabled=f.enabled,
+                    )
+                )
+        if changed and clamped:
+            self._strip_canvas.set_frames(clamped, select_idx=min(self._strip_canvas.selected_idx, len(clamped) - 1))
+        self._render_strip_overview()
+
+    def _on_toggle_strip_view(self) -> None:
+        self._strip_show_positive = not self._strip_show_positive
+        self._btn_toggle_strip_inv.setText(
+            "보기: 반전 컬러" if self._strip_show_positive else "보기: 원본 네거티브"
+        )
+        self._render_strip_overview()
+
+    def _render_strip_overview(self) -> None:
+        if self._raw_strip_result is None:
+            return
+        landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
+        if self._strip_show_positive:
+            strip_params = replace(self._default_params, rotation_deg=0, flip_horizontal=False)
+            disp = develop_film_frame(landscape_rgb, strip_params, output_16bit=False)
+        else:
+            disp = (landscape_rgb >> 8).astype(np.uint8) if landscape_rgb.dtype == np.uint16 else landscape_rgb
+        self._strip_canvas.set_strip_image(
+            disp,
+            length_mm=self._raw_strip_result.h_mm,
+            height_mm=self._strip_height_mm,
+        )
+
+    # --- High-Res Frame Scanning ---
+
+    def _gather_scan_cfg(self) -> dict:
+        ms_val = int(self._combo_multisampling.currentData() or 1) if self._combo_multisampling.isEnabled() else 1
+        return {
+            "dpi": int(self._combo_dpi.currentData()),
+            "bit_depth": int(self._combo_depth.currentData()),
+            "include_ir": self._chk_ir_scan.isChecked(),
+            "autofocus": self._chk_af.isChecked(),
+            "multisampling": ms_val,
+        }
+
+    def _validate_frame_lengths(self, targets: list[FrameBox]) -> bool:
+        max_mm = self._max_single_pass_mm()
+        exceeded = False
+        for box in targets:
+            if box.length_mm > max_mm + 1e-6:
+                box.length_mm = max_mm
+                exceeded = True
+        if exceeded:
+            self._strip_canvas.update()
+            self._refresh_frame_list()
+            self._on_max_frame_length_exceeded(max_mm)
+            return False
+        return True
+
+    def _on_preview_single_clicked(self) -> None:
+        idx = self._strip_canvas.selected_idx
+        if not (0 <= idx < len(self._strip_canvas.frames)):
+            QMessageBox.information(self, "프레임 선택", "Tab 1에서 프리뷰할 프레임을 먼저 선택하세요.")
+            return
+        box = self._strip_canvas.frames[idx]
+        if not self._validate_frame_lengths([box]):
+            return
+        self._last_task_is_batch = False
+        self._log(f"선택 프레임 F{box.index} 빠른 프리뷰 시작 (미저장 · {box.y_mm:.1f}~{box.end_mm():.1f}mm)...")
+        self._start_worker("preview_frame", frames=[box], cfg={})
+
+    def _on_scan_single_clicked(self) -> None:
+        idx = self._strip_canvas.selected_idx
+        if not (0 <= idx < len(self._strip_canvas.frames)):
+            QMessageBox.information(self, "프레임 선택", "Tab 1에서 스캔할 프레임을 먼저 선택하세요.")
+            return
+        box = self._strip_canvas.frames[idx]
+        if not self._validate_frame_lengths([box]):
+            return
+        self._last_task_is_batch = False
+        self._log(f"선택 프레임 F{box.index} 고해상도 스캔 시작 ({box.y_mm:.1f}~{box.end_mm():.1f}mm)...")
+        self._start_worker("scan_frames", frames=[box], cfg=self._gather_scan_cfg())
+
+    def _on_scan_batch_clicked(self) -> None:
+        targets = [f for f in self._strip_canvas.frames if f.enabled]
+        if not targets:
+            QMessageBox.information(self, "프레임 없음", "체크된 프레임이 하나도 없습니다.")
+            return
+        if not self._validate_frame_lengths(targets):
+            return
+        self._last_task_is_batch = True
+        self._log(f"일괄 스캔 시작: {len(targets)}컷 선택됨")
+        self._start_worker("scan_frames", frames=targets, cfg=self._gather_scan_cfg())
+
+    def _on_cancel_clicked(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self._last_task_is_batch = False
+            self._log("스캔 중단 요청 중...")
+            self._worker.cancel()
+
+    def _on_frame_previewed(self, frame_index: int, res: ScanResult) -> None:
+        self._scanned_frames[frame_index] = res
+        self._preview_only_frames.add(frame_index)
+        self._frame_scan_gen[frame_index] = self._frame_scan_gen.get(frame_index, 0) + 1
+        self._preview_proxies.pop(frame_index, None)
+        for k in [k for k in self._ir_proxy_cache if k[0] == frame_index]:
+            self._ir_proxy_cache.pop(k, None)
+        for k in [k for k in self._ir_analysis_cache if k[0] == frame_index]:
+            self._ir_analysis_cache.pop(k, None)
+        if frame_index not in self._frame_params:
+            self._frame_params[frame_index] = replace(self._default_params)
+
+        self._refresh_dev_frame_combo(select_frame_index=frame_index)
+        self._refresh_frame_list()
+
+    def _on_frame_scanned(self, frame_index: int, res: ScanResult) -> None:
+        self._preview_only_frames.discard(frame_index)
+        self._scanned_frames[frame_index] = res
+        self._frame_scan_gen[frame_index] = self._frame_scan_gen.get(frame_index, 0) + 1
+        self._preview_proxies.pop(frame_index, None)
+        for k in [k for k in self._ir_proxy_cache if k[0] == frame_index]:
+            self._ir_proxy_cache.pop(k, None)
+        for k in [k for k in self._ir_analysis_cache if k[0] == frame_index]:
+            self._ir_analysis_cache.pop(k, None)
+        if frame_index not in self._frame_params:
+            self._frame_params[frame_index] = replace(self._default_params)
+        self._frame_start_nums[frame_index] = self._current_batch_start_num
+        self._session_scan_success_count += 1
+
+        self._refresh_dev_frame_combo(select_frame_index=frame_index)
+        self._refresh_frame_list()
+
+        if res.focus_pos is not None:
+            self._log(f"F{frame_index} 오토포커스 위치: {res.focus_pos}")
+
+        if self._chk_auto_save.isChecked():
+            if not self._export_worker.isRunning():
+                self._export_worker.start()
+            params = replace(self._frame_params.get(frame_index, self._default_params))
+            self._export_worker.enqueue({
+                "frame_index": frame_index,
+                "res": res,
+                "params": params,
+                "out_dir": self._edit_out_dir.text().strip() or self._output_dir,
+                "prefix": self._edit_prefix.text().strip() or "film_roll",
+                "fmt": str(self._combo_format.currentData()),
+                "start_num": self._current_batch_start_num,
+                "prevent_overwrite": self._chk_prevent_overwrite.isChecked(),
+                "jpeg_quality": int(self._spin_jpg_quality.value()),
+                "dump_raw_ir": self._chk_dump_raw_ir.isChecked(),
+            })
+            self._log(f"F{frame_index} 백그라운드 현상·저장 대기열에 추가됨")
+
+    def _on_frame_exported(self, frame_index: int, saved: list) -> None:
+        self._log(f"F{frame_index} 저장 완료: {', '.join(saved)}")
+
+    def _on_frame_export_failed(self, frame_index: int, err: str) -> None:
+        err_txt = f"F{frame_index} 자동 저장 실패: {err}"
+        self._log(err_txt)
+        QMessageBox.warning(self, "자동 저장 오류", err_txt)
+
+    def _on_worker_progress(self, pct: int, msg: str) -> None:
+        self._progress.setValue(pct)
+        if pct >= 3 and self._task_start_t > 0.0:
+            elapsed = max(0.0, time.monotonic() - self._task_start_t)
+            if elapsed >= 2.0:
+                eta = elapsed * (100 - pct) / max(1, pct)
+                msg = f"{msg} | 경과 {_format_duration(elapsed)} · 남음 약 {_format_duration(eta)}"
+        self._lbl_progress.setText(msg)
+
+    def _on_worker_finished(self, action: str, ok: bool, msg: str, error: object) -> None:
+        was_batch = self._last_task_is_batch
+        self._last_task_is_batch = False
+        self._set_busy(False)
+        self._lbl_progress.setText(msg)
+        self._log(msg)
+
+        if action == "scan_frames":
+            success_count = max(
+                self._session_scan_success_count,
+                getattr(self._worker, "scanned_success_count", 0),
+            )
+            self._session_scan_success_count = 0
+            if success_count > 0:
+                self._increment_sequential_start_num(success_count)
+
+        if action == "eject" and ok:
+            self._last_film_ready = False
+            self._clear_film_session_state()
+
+        if not self._close_pending and self._enable_film_watch and not self._poll_timer.isActive():
+            self._poll_timer.start()
+
+        if action == "diagnostics" and ok and self._pending_auto_preview:
+            self._pending_auto_preview = False
+            self._log("[자동 감지] SA-21 필름 인식 → 통스트립 자동 프리뷰 시작 (100 DPI)")
+            self._on_scan_strip_clicked()
+            return
+
+        if action == "diagnostics" and not ok and self._silent_diag_failure:
+            self._silent_diag_failure = False
+            if isinstance(error, TransportError) and error.is_disconnected:
+                self._set_status_indicator("미연결", "#64748b", "스캐너 대기 중")
+                self._lbl_progress.setText("대기 중 (스캐너 미연결)")
+            else:
+                self._set_status_indicator(
+                    "응답 오류",
+                    "#f59e0b",
+                    f"스캐너 응답 확인 필요: {error or msg}",
+                )
+                self._lbl_progress.setText("대기 중 (스캐너 응답 확인 필요)")
+            return
+
+        self._silent_diag_failure = False
+        if not ok and "중단" not in msg and not self._close_pending:
+            QMessageBox.warning(self, "작업 알림", msg)
+            return
+
+        if ok and action in ("strip_overview", "scan_frames", "preview_frame") and self._chk_sound_alert.isChecked():
+            QApplication.beep()
+
+        if action == "preview_frame" and ok and self._scanned_frames:
+            self._tabs.setCurrentIndex(1)
+            self._update_develop_preview()
+        elif action == "scan_frames" and ok and self._scanned_frames:
+            self._tabs.setCurrentIndex(1)
+            self._update_develop_preview()
+            if was_batch and self._chk_auto_eject.isChecked():
+                self._log("[자동 배출] 일괄 스캔 완료 → SA-21 필름 배출 시작")
+                self._start_worker("eject")
+
+    # --- Develop & Export Handlers ---
+
+    def _refresh_dev_frame_combo(self, select_frame_index: Optional[int] = None) -> None:
+        self._combo_dev_frame.blockSignals(True)
+        prev = select_frame_index if select_frame_index is not None else self._combo_dev_frame.currentData()
+        self._combo_dev_frame.clear()
+        for idx in sorted(self._scanned_frames):
+            res = self._scanned_frames[idx]
+            if idx in self._preview_only_frames:
+                self._combo_dev_frame.addItem(f"F{idx} (프리뷰 · {res.dpi} DPI)", idx)
+            else:
+                self._combo_dev_frame.addItem(f"F{idx} ({res.dpi} DPI)", idx)
+        if prev is not None:
+            pos = self._combo_dev_frame.findData(prev)
+            if pos >= 0:
+                self._combo_dev_frame.setCurrentIndex(pos)
+        self._combo_dev_frame.blockSignals(False)
+        self._on_dev_frame_changed()
+
+    def _on_dev_frame_changed(self) -> None:
+        fidx = self._combo_dev_frame.currentData()
+        if fidx is None or fidx not in self._scanned_frames:
+            return
+        params = self._frame_params.get(fidx, self._default_params)
+        self._sync_dev_controls_from_params(params)
+        self._update_develop_preview()
+
+    def _sync_dev_controls_from_params(self, p: RenderParams) -> None:
+        self._updating_controls = True
+        try:
+            for combo in (self._combo_film_type, self._combo_film_type_main):
+                ci = combo.findData(p.film_type)
+                if ci >= 0:
+                    combo.setCurrentIndex(ci)
+            self._sld_ev.setValue(int(round(p.exposure_ev * 100)))
+            self._sld_con.setValue(int(round(p.contrast * 100)))
+            self._sld_bclip.setValue(int(round(p.black_clip_pct * 10)))
+            self._sld_wclip.setValue(int(round(p.white_clip_pct * 10)))
+            self._sld_temp.setValue(int(round(p.temperature * 100)))
+            self._sld_tint.setValue(int(round(p.tint * 100)))
+            self._sld_sat.setValue(int(round(p.saturation * 100)))
+            self._sld_sharp.setValue(int(round(p.sharpness * 100)))
+            self._chk_ir_remove.setChecked(p.ir_dust_removal)
+            self._sld_ir_sens.setValue(int(round(p.ir_sensitivity * 100)))
+            ri = self._combo_rot.findData(p.rotation_deg)
+            if ri >= 0:
+                self._combo_rot.setCurrentIndex(ri)
+            self._chk_flip.setChecked(p.flip_horizontal)
+            self._last_film_type = p.film_type
+            self._refresh_slider_labels()
+        finally:
+            self._updating_controls = False
+
+    def _refresh_slider_labels(self) -> None:
+        self._lbl_ev.setText(f"{self._sld_ev.value() / 100.0:+.2f}")
+        self._lbl_con.setText(f"{self._sld_con.value() / 100.0:.2f}")
+        self._lbl_bclip.setText(f"{self._sld_bclip.value() / 10.0:.1f}%")
+        self._lbl_wclip.setText(f"{self._sld_wclip.value() / 10.0:.1f}%")
+        self._lbl_temp.setText(f"{self._sld_temp.value() / 100.0:+.2f}")
+        self._lbl_tint.setText(f"{self._sld_tint.value() / 100.0:+.2f}")
+        self._lbl_sat.setText(f"{self._sld_sat.value() / 100.0:.2f}")
+        self._lbl_sharp.setText(f"{self._sld_sharp.value() / 100.0:.2f}")
+        self._lbl_ir_sens.setText(f"{self._sld_ir_sens.value() / 100.0:.2f}")
+
+    def _read_params_from_controls(self) -> RenderParams:
+        return RenderParams(
+            film_type=str(self._combo_film_type.currentData()),
+            exposure_ev=self._sld_ev.value() / 100.0,
+            contrast=self._sld_con.value() / 100.0,
+            black_clip_pct=self._sld_bclip.value() / 10.0,
+            white_clip_pct=self._sld_wclip.value() / 10.0,
+            temperature=self._sld_temp.value() / 100.0,
+            tint=self._sld_tint.value() / 100.0,
+            saturation=self._sld_sat.value() / 100.0,
+            sharpness=self._sld_sharp.value() / 100.0,
+            ir_dust_removal=self._chk_ir_remove.isChecked(),
+            ir_sensitivity=self._sld_ir_sens.value() / 100.0,
+            rotation_deg=int(self._combo_rot.currentData()),
+            flip_horizontal=self._chk_flip.isChecked(),
+        )
+
+    def _on_film_type_changed(self, source_combo: Optional[QComboBox] = None) -> None:
+        if self._updating_controls:
+            return
+        src = source_combo or self._combo_film_type
+        new_type = str(src.currentData())
+
+        self._updating_controls = True
+        try:
+            other = self._combo_film_type_main if src is self._combo_film_type else self._combo_film_type
+            oi = other.findData(new_type)
+            if oi >= 0:
+                other.setCurrentIndex(oi)
+
+            if new_type != self._last_film_type:
+                prev_type = self._last_film_type
+                self._last_film_type = new_type
+                if new_type == "bw_negative":
+                    self._chk_ir_remove.setChecked(False)
+                    self._chk_ir_scan.setChecked(False)
+                    self._log("[안내] 흑백(B&W) 선택 → 스캔 IR 채널 및 IR 먼지 복구를 자동으로 껐습니다.")
+                elif prev_type == "bw_negative":
+                    self._chk_ir_remove.setChecked(True)
+                    self._chk_ir_scan.setChecked(True)
+                    self._log("[안내] 컬러/슬라이드 선택 → 스캔 IR 채널 및 IR 먼지 복구를 자동으로 켰습니다.")
+        finally:
+            self._updating_controls = False
+
+        self._on_dev_param_changed()
+        self._render_strip_overview()
+
+    def _commit_dev_controls(self) -> None:
+        self._refresh_slider_labels()
+        params = self._read_params_from_controls()
+        fidx = self._combo_dev_frame.currentData()
+        if fidx is not None:
+            self._frame_params[fidx] = params
+        self._default_params = params
+
+    def _on_dev_slider_moved(self) -> None:
+        if self._updating_controls:
+            return
+        self._commit_dev_controls()
+        self._preview_debounce_timer.start()
+
+    def _on_dev_param_changed(self) -> None:
+        if self._updating_controls:
+            return
+        self._preview_debounce_timer.stop()
+        self._commit_dev_controls()
+        self._update_develop_preview()
+
+    def _get_preview_proxy(self, fidx: int, res: ScanResult) -> tuple[np.ndarray, Optional[np.ndarray], int]:
+        cached = self._preview_proxies.get(fidx)
+        if cached is not None:
+            return cached
+        raw_rgb, raw_ir = _orient_scan_landscape(res)
+        h, w = raw_rgb.shape[:2]
+        max_dim = max(h, w)
+        if max_dim > 1400:
+            scale = 1400.0 / float(max_dim)
+            nw = max(64, int(round(w * scale)))
+            nh = max(64, int(round(h * scale)))
+            p_rgb = cv2.resize(raw_rgb, (nw, nh), interpolation=cv2.INTER_AREA)
+            p_ir = cv2.resize(raw_ir, (nw, nh), interpolation=cv2.INTER_AREA) if raw_ir is not None else None
+            proxy_dpi = max(1, int(round(res.dpi * 1400.0 / float(max_dim))))
+        else:
+            p_rgb = raw_rgb
+            p_ir = raw_ir
+            proxy_dpi = int(res.dpi)
+        self._preview_proxies[fidx] = (p_rgb, p_ir, proxy_dpi)
+        return p_rgb, p_ir, proxy_dpi
+
+    def _apply_dev_preview_pixmap(self) -> None:
+        if self._last_dev_pixmap is None or self._last_dev_pixmap.isNull():
+            return
+        if self._btn_zoom_100.isChecked():
+            self._preview_scroll.setWidgetResizable(False)
+            self._preview_label.setPixmap(self._last_dev_pixmap)
+            self._preview_label.resize(self._last_dev_pixmap.size())
+            return
+        self._preview_scroll.setWidgetResizable(True)
+        target_w = max(420, self._preview_scroll.viewport().width() - 24)
+        target_h = max(320, self._preview_scroll.viewport().height() - 24)
+        self._preview_label.setPixmap(
+            self._last_dev_pixmap.scaled(target_w, target_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        )
+
+    def _on_dev_image_hovered(self, x: int, y: int) -> None:
+        self._lbl_dev_cursor.setText(f"X: {x}, Y: {y} px")
+
+    def _on_dev_image_left(self) -> None:
+        self._lbl_dev_cursor.setText("좌표: -")
+
+    def _apply_preview_display(
+        self,
+        fidx: int,
+        res: ScanResult,
+        params: RenderParams,
+        disp_u8: np.ndarray,
+        ir_state_label: str,
+        is_grayscale: bool,
+    ) -> None:
+        self._histogram.set_image(disp_u8, is_grayscale=is_grayscale)
+        orig_w, orig_h = res.height_px, res.width_px
+        if (params.rotation_deg % 180) == 90:
+            orig_w, orig_h = orig_h, orig_w
+        self._preview_label.set_source_size(orig_w, orig_h)
+        self._last_dev_pixmap = _np_to_pixmap(disp_u8)
+        self._apply_dev_preview_pixmap()
+        ms_tag = f" · {res.multisampling}x" if getattr(res, "multisampling", 1) > 1 else ""
+        preview_tag = " · [빠른 프리뷰 · 미저장]" if fidx in self._preview_only_frames else ""
+        self._lbl_dev_meta.setText(
+            f"F{fidx} · {orig_w}x{orig_h} px · {res.dpi} DPI · {res.bit_depth}-bit{ms_tag} · {ir_state_label}{preview_tag}"
+        )
+
+    def _on_preview_ready(self, gen: int, result: dict[str, Any]) -> None:
+        if result.get("error"):
+            if gen == self._preview_gen:
+                self._log(f"[프리뷰 오류] {result['error']}")
+            return
+        if gen != self._preview_gen:
+            return
+        fidx = result.get("fidx")
+        if fidx is None or fidx not in self._scanned_frames:
+            return
+        if result.get("scan_gen") != self._frame_scan_gen.get(fidx, 0):
+            return
+
+        analysis_entry = result.get("analysis_entry")
+        analysis_key = result.get("analysis_key")
+        if analysis_entry is not None and analysis_key is not None:
+            self._ir_analysis_cache[analysis_key] = analysis_entry
+            self._ir_analysis_cache.move_to_end(analysis_key)
+            while len(self._ir_analysis_cache) > self._ir_analysis_cache_max:
+                self._ir_analysis_cache.popitem(last=False)
+
+        cache_entry = result.get("cache_entry")
+        cache_key = result.get("cache_key")
+        if cache_entry is not None and cache_key is not None:
+            self._ir_proxy_cache[cache_key] = cache_entry
+            self._ir_proxy_cache.move_to_end(cache_key)
+            while len(self._ir_proxy_cache) > self._ir_proxy_cache_max:
+                self._ir_proxy_cache.popitem(last=False)
+
+        res = self._scanned_frames[fidx]
+        self._apply_preview_display(
+            fidx=fidx,
+            res=res,
+            params=result["params"],
+            disp_u8=result["disp_u8"],
+            ir_state_label=result["ir_label"],
+            is_grayscale=bool(result["is_grayscale"]),
+        )
+
+    def _update_develop_preview(self) -> None:
+        self._preview_gen += 1
+        gen = self._preview_gen
+        fidx = self._combo_dev_frame.currentData()
+        if fidx is None or fidx not in self._scanned_frames:
+            self._preview_worker.clear_pending()
+            self._last_dev_pixmap = None
+            self._preview_label.set_source_size(0, 0)
+            self._lbl_dev_cursor.setText("좌표: -")
+            self._histogram.set_image(None)
+            return
+        res = self._scanned_frames[fidx]
+        params = self._frame_params.get(fidx, self._default_params)
+        proxy_rgb, proxy_ir, proxy_dpi = self._get_preview_proxy(fidx, res)
+        scan_gen = self._frame_scan_gen.get(fidx, 0)
+        analysis_key = (fidx, scan_gen, params.film_type)
+        cache_key = (fidx, scan_gen, params.film_type, int(round(params.ir_sensitivity * 100)))
+
+        mode = self._combo_view_mode.currentIndex()
+        if mode == 0:
+            compare_orig = self._btn_compare_orig.isChecked()
+            need_ir = (
+                (not compare_orig)
+                and params.ir_dust_removal
+                and (proxy_ir is not None)
+                and (params.film_type != "bw_negative")
+            )
+            cached_entry = None
+            cached_analysis = None
+            full_rgb = None
+            full_ir = None
+            if need_ir:
+                cached_entry = self._ir_proxy_cache.get(cache_key)
+                if cached_entry is not None:
+                    self._ir_proxy_cache.move_to_end(cache_key)
+                else:
+                    cached_analysis = self._ir_analysis_cache.get(analysis_key)
+                    if cached_analysis is not None:
+                        self._ir_analysis_cache.move_to_end(analysis_key)
+                    else:
+                        full_rgb, full_ir = _orient_scan_landscape(res)
+            self._preview_worker.submit(
+                gen,
+                {
+                    "fidx": fidx,
+                    "scan_gen": scan_gen,
+                    "mode": 0,
+                    "params": replace(params),
+                    "proxy_rgb": proxy_rgb,
+                    "proxy_ir": proxy_ir,
+                    "proxy_dpi": proxy_dpi,
+                    "compare_orig": compare_orig,
+                    "need_ir_compute": need_ir and cached_entry is None,
+                    "cached_entry": cached_entry,
+                    "cache_key": cache_key,
+                    "analysis_key": analysis_key,
+                    "cached_analysis": cached_analysis,
+                    "full_rgb": full_rgb,
+                    "full_ir": full_ir,
+                    "full_dpi": int(res.dpi),
+                },
+            )
+            return
+
+        if mode == 1:
+            self._preview_worker.clear_pending()
+            raw8 = (proxy_rgb >> 8).astype(np.uint8) if proxy_rgb.dtype == np.uint16 else proxy_rgb
+            disp_u8 = _apply_orientation_u8(raw8, params.rotation_deg, params.flip_horizontal)
+            self._apply_preview_display(
+                fidx=fidx,
+                res=res,
+                params=params,
+                disp_u8=disp_u8,
+                ir_state_label="원본 네거티브",
+                is_grayscale=False,
+            )
+            return
+
+        # Mode 2: IR dust mask
+        if proxy_ir is None:
+            self._preview_worker.clear_pending()
+            self._last_dev_pixmap = None
+            self._preview_label.set_source_size(0, 0)
+            self._lbl_dev_cursor.setText("좌표: -")
+            self._preview_label.setPixmap(QPixmap())
+            self._preview_label.setText("이 스캔에는 적외선(IR) 채널 데이터가 없습니다.")
+            self._lbl_dev_meta.setText(f"F{fidx} · IR 데이터 없음")
+            self._histogram.set_image(None)
+            return
+
+        if not params.ir_dust_removal:
+            self._preview_worker.clear_pending()
+            ir_u8 = _ir_to_u8_gray(proxy_ir, proxy_ir.dtype == np.uint16)
+            disp_u8 = _render_mode2_overlay(ir_u8, None, params.rotation_deg, params.flip_horizontal)
+            self._apply_preview_display(
+                fidx=fidx,
+                res=res,
+                params=params,
+                disp_u8=disp_u8,
+                ir_state_label="IR 보정 OFF (원본 IR)",
+                is_grayscale=True,
+            )
+            return
+
+        if params.film_type == "bw_negative":
+            self._preview_worker.clear_pending()
+            ir_u8 = _ir_to_u8_gray(proxy_ir, proxy_ir.dtype == np.uint16)
+            disp_u8 = _render_mode2_overlay(ir_u8, None, params.rotation_deg, params.flip_horizontal)
+            self._apply_preview_display(
+                fidx=fidx,
+                res=res,
+                params=params,
+                disp_u8=disp_u8,
+                ir_state_label="IR 마스크 (생략: bw_negative)",
+                is_grayscale=True,
+            )
+            return
+
+        cached_entry = self._ir_proxy_cache.get(cache_key)
+        if cached_entry is not None:
+            self._preview_worker.clear_pending()
+            self._ir_proxy_cache.move_to_end(cache_key)
+            disp_u8 = _render_mode2_overlay(
+                cached_entry["ir_aligned_u8"],
+                cached_entry["defect_mask"],
+                params.rotation_deg,
+                params.flip_horizontal,
+            )
+            ir_label = _format_mode2_ir_label(cached_entry["defect_mask"], cached_entry.get("diag"))
+            self._apply_preview_display(
+                fidx=fidx,
+                res=res,
+                params=params,
+                disp_u8=disp_u8,
+                ir_state_label=ir_label,
+                is_grayscale=True,
+            )
+            return
+
+        cached_analysis = self._ir_analysis_cache.get(analysis_key)
+        if cached_analysis is not None:
+            self._ir_analysis_cache.move_to_end(analysis_key)
+            full_rgb, full_ir = None, None
+        else:
+            full_rgb, full_ir = _orient_scan_landscape(res)
+
+        self._preview_worker.submit(
+            gen,
+            {
+                "fidx": fidx,
+                "scan_gen": scan_gen,
+                "mode": 2,
+                "params": replace(params),
+                "proxy_rgb": proxy_rgb,
+                "proxy_ir": proxy_ir,
+                "proxy_dpi": proxy_dpi,
+                "compare_orig": False,
+                "need_ir_compute": True,
+                "cached_entry": None,
+                "cache_key": cache_key,
+                "analysis_key": analysis_key,
+                "cached_analysis": cached_analysis,
+                "full_rgb": full_rgb,
+                "full_ir": full_ir,
+                "full_dpi": int(res.dpi),
+            },
+        )
+
+    def _on_apply_params_all(self) -> None:
+        cur = self._read_params_from_controls()
+        for fidx in list(self._scanned_frames):
+            self._frame_params[fidx] = replace(cur)
+        self._default_params = cur
+        self._log("현재 보정 파라미터를 모든 스캔 프레임에 일괄 적용했습니다.")
+
+    def _on_reset_params(self) -> None:
+        fresh = RenderParams()
+        fidx = self._combo_dev_frame.currentData()
+        if fidx is not None:
+            self._frame_params[fidx] = fresh
+        self._default_params = fresh
+        self._sync_dev_controls_from_params(fresh)
+        self._update_develop_preview()
+        self._render_strip_overview()
+
+    def _on_browse_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "스캔 저장 폴더 선택", self._edit_out_dir.text())
+        if chosen:
+            self._edit_out_dir.setText(chosen)
+
+    def _on_open_output_dir(self) -> None:
+        out_dir = Path(self._edit_out_dir.text().strip() or self._output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(out_dir)))
+
+    def _update_jpg_quality_enabled(self) -> None:
+        fmt = str(self._combo_format.currentData())
+        self._spin_jpg_quality.setEnabled(fmt in ("jpg", "both"))
+
+    def _on_start_num_changed(self, val: int) -> None:
+        self._settings.setValue("export/start_num", int(val))
+
+    def _increment_sequential_start_num(self, count: int) -> int:
+        """Increment the export start number setting by count of successfully scanned frames."""
+        if count <= 0:
+            return int(self._spin_start_num.value())
+        curr = int(self._spin_start_num.value())
+        new_val = min(self._spin_start_num.maximum(), curr + count)
+        self._spin_start_num.setValue(new_val)
+        self._settings.setValue("export/start_num", new_val)
+        self._log(f"파일 시작 번호 자동 갱신: {curr} -> {new_val} (+{count})")
+        return new_val
+
+    def _export_frame(self, frame_index: int, res: ScanResult) -> list[str]:
+        params = self._frame_params.get(frame_index, self._default_params)
+        start_num = self._frame_start_nums.get(frame_index, int(self._spin_start_num.value()))
+        return _export_scan_result(
+            res=res,
+            params=params,
+            out_dir=Path(self._edit_out_dir.text().strip() or self._output_dir),
+            prefix=self._edit_prefix.text().strip() or "film_roll",
+            fmt=str(self._combo_format.currentData()),
+            start_num=start_num,
+            prevent_overwrite=self._chk_prevent_overwrite.isChecked(),
+            jpeg_quality=int(self._spin_jpg_quality.value()),
+            frame_index=frame_index,
+            dump_raw_ir=self._chk_dump_raw_ir.isChecked(),
+        )
+
+    def _on_save_current_frame(self) -> None:
+        fidx = self._combo_dev_frame.currentData()
+        if fidx is None or fidx not in self._scanned_frames:
+            QMessageBox.information(self, "저장 불가", "먼저 프레임을 스캔해 주세요.")
+            return
+        saved = self._export_frame(fidx, self._scanned_frames[fidx])
+        self._log(f"F{fidx} 수동 저장 완료 -> {self._edit_out_dir.text()} ({', '.join(saved)})")
+        QMessageBox.information(self, "저장 완료", f"저장 완료:\n" + "\n".join(saved))
+
+    def _on_save_all_frames(self) -> None:
+        if not self._scanned_frames:
+            QMessageBox.information(self, "저장 불가", "먼저 프레임을 스캔해 주세요.")
+            return
+        exportable = [fidx for fidx in sorted(self._scanned_frames) if fidx not in self._preview_only_frames]
+        if not exportable:
+            QMessageBox.information(
+                self,
+                "저장 불가",
+                "일괄 저장할 고해상도 스캔 프레임이 없습니다.\n(빠른 프리뷰 프레임은 일괄 저장에서 제외됩니다.)",
+            )
+            return
+        all_saved: list[str] = []
+        for fidx in exportable:
+            saved = self._export_frame(fidx, self._scanned_frames[fidx])
+            all_saved.extend(saved)
+        self._log(f"스캔된 {len(exportable)}컷 일괄 저장 완료 -> {self._edit_out_dir.text()} ({len(all_saved)}개 파일)")
+        QMessageBox.information(self, "일괄 저장 완료", f"{len(all_saved)}개 파일 저장 완료:\n" + "\n".join(all_saved))
+
+    # --- Settings Persistence & Lifecycle ---
+
+    def _load_settings(self) -> None:
+        s = self._settings
+        out_dir = s.value("export/output_dir", type=str)
+        if out_dir:
+            self._edit_out_dir.setText(out_dir)
+        prefix = s.value("export/prefix", type=str)
+        if prefix:
+            self._edit_prefix.setText(prefix)
+        fmt = s.value("export/format", type=str)
+        if fmt:
+            fi = self._combo_format.findData(fmt)
+            if fi >= 0:
+                self._combo_format.setCurrentIndex(fi)
+        self._update_jpg_quality_enabled()
+        if s.contains("export/jpeg_quality"):
+            q = max(1, min(100, int(s.value("export/jpeg_quality", 100, type=int))))
+            self._spin_jpg_quality.setValue(q)
+        if s.contains("export/auto_save"):
+            self._chk_auto_save.setChecked(s.value("export/auto_save", True, type=bool))
+        if s.contains("export/start_num"):
+            self._spin_start_num.setValue(max(1, int(s.value("export/start_num", 1, type=int))))
+        if s.contains("export/prevent_overwrite"):
+            self._chk_prevent_overwrite.setChecked(s.value("export/prevent_overwrite", True, type=bool))
+        if s.contains("export/dump_raw_ir"):
+            self._chk_dump_raw_ir.setChecked(s.value("export/dump_raw_ir", False, type=bool))
+
+        if s.contains("scan/dpi"):
+            di = self._combo_dpi.findData(int(s.value("scan/dpi", 2000, type=int)))
+            if di >= 0:
+                self._combo_dpi.setCurrentIndex(di)
+        if s.contains("scan/bit_depth"):
+            bi = self._combo_depth.findData(int(s.value("scan/bit_depth", 14, type=int)))
+            if bi >= 0:
+                self._combo_depth.setCurrentIndex(bi)
+        if s.contains("scan/multisampling"):
+            ms_saved = int(s.value("scan/multisampling", 1, type=int))
+            if ms_saved in (1, 2, 4, 8, 16):
+                self._saved_multisampling = ms_saved
+        if s.contains("scan/include_ir"):
+            self._chk_ir_scan.setChecked(s.value("scan/include_ir", True, type=bool))
+        if not s.value("app/af_default_v2", False, type=bool):
+            self._chk_af.setChecked(True)
+            s.setValue("app/af_default_v2", True)
+        elif s.contains("scan/autofocus"):
+            self._chk_af.setChecked(s.value("scan/autofocus", True, type=bool))
+        if s.contains("app/auto_preview"):
+            self._chk_auto_preview.setChecked(s.value("app/auto_preview", True, type=bool))
+        if s.contains("app/auto_eject"):
+            self._chk_auto_eject.setChecked(s.value("app/auto_eject", False, type=bool))
+        if s.contains("app/sound_alert"):
+            self._chk_sound_alert.setChecked(s.value("app/sound_alert", True, type=bool))
+
+        film_type = s.value("develop/film_type", type=str)
+        if film_type in ("color_negative", "bw_negative", "slide_positive"):
+            default_ir_rm = False if film_type == "bw_negative" else True
+            ir_rm = s.value("develop/ir_dust_removal", default_ir_rm, type=bool)
+            self._default_params = replace(self._default_params, film_type=film_type, ir_dust_removal=ir_rm)
+
+        if s.contains("strip/auto_y_calibrate"):
+            self._chk_auto_y_cal.setChecked(s.value("strip/auto_y_calibrate", False, type=bool))
+        for key in s.allKeys():
+            if key.startswith("strip/y_offset_"):
+                model_key = key[len("strip/y_offset_") :]
+                if model_key:
+                    try:
+                        self._saved_y_offsets[model_key] = float(s.value(key, 0.0, type=float))
+                    except Exception:
+                        pass
+
+        has_layout = any(s.contains(k) for k in ("strip/offset", "strip/pitch", "strip/flen"))
+        if has_layout:
+            if s.contains("strip/offset"):
+                self._spin_offset.setValue(float(s.value("strip/offset", 2.5, type=float)))
+            if s.contains("strip/pitch"):
+                self._spin_pitch.setValue(float(s.value("strip/pitch", 38.0, type=float)))
+            if s.contains("strip/flen"):
+                saved_flen = float(s.value("strip/flen", 37.84, type=float))
+                if not s.value("app/flen_default_v2", False, type=bool):
+                    if abs(saved_flen - 36.0) < 0.05:
+                        saved_flen = 37.84
+                    s.setValue("app/flen_default_v2", True)
+                saved_flen = min(saved_flen, self._max_single_pass_mm())
+                self._spin_flen.blockSignals(True)
+                self._spin_flen.setValue(saved_flen)
+                self._spin_flen.blockSignals(False)
+            self._on_relayout_clicked()
+
+        geom = s.value("window/geometry")
+        if geom is not None:
+            self.restoreGeometry(geom)
+
+    def _save_settings(self) -> None:
+        s = self._settings
+        s.setValue("export/output_dir", self._edit_out_dir.text().strip() or self._output_dir)
+        s.setValue("export/prefix", self._edit_prefix.text().strip() or "film_roll")
+        s.setValue("export/format", str(self._combo_format.currentData()))
+        s.setValue("export/jpeg_quality", int(self._spin_jpg_quality.value()))
+        s.setValue("export/auto_save", self._chk_auto_save.isChecked())
+        s.setValue("export/start_num", int(self._spin_start_num.value()))
+        s.setValue("export/prevent_overwrite", self._chk_prevent_overwrite.isChecked())
+        s.setValue("export/dump_raw_ir", self._chk_dump_raw_ir.isChecked())
+
+        s.setValue("scan/dpi", int(self._combo_dpi.currentData()))
+        s.setValue("scan/bit_depth", int(self._combo_depth.currentData()))
+        s.setValue("scan/multisampling", int(self._saved_multisampling))
+        s.setValue("scan/include_ir", self._chk_ir_scan.isChecked())
+        s.setValue("scan/autofocus", self._chk_af.isChecked())
+        s.setValue("app/auto_preview", self._chk_auto_preview.isChecked())
+        s.setValue("app/auto_eject", self._chk_auto_eject.isChecked())
+        s.setValue("app/sound_alert", self._chk_sound_alert.isChecked())
+
+        s.setValue("develop/film_type", str(self._combo_film_type.currentData()))
+        s.setValue("develop/ir_dust_removal", self._chk_ir_remove.isChecked())
+
+        s.setValue("strip/offset", float(self._spin_offset.value()))
+        s.setValue("strip/pitch", float(self._spin_pitch.value()))
+        s.setValue("strip/flen", float(self._spin_flen.value()))
+        s.setValue("strip/auto_y_calibrate", self._chk_auto_y_cal.isChecked())
+        for model_key, val in self._saved_y_offsets.items():
+            s.setValue(f"strip/y_offset_{model_key}", float(val))
+        s.setValue("window/geometry", self.saveGeometry())
+        s.sync()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_dev_preview_pixmap()
+
+    def closeEvent(self, event) -> None:
+        if self._close_pending:
+            event.ignore()
+            return
+        self._poll_timer.stop()
+        self._preview_debounce_timer.stop()
+        self._save_settings()
+        running_threads = [
+            thread
+            for thread in (self._worker, self._poll_worker)
+            if thread is not None and thread.isRunning()
+        ]
+        if running_threads:
+            event.ignore()
+            self._close_pending = True
+            self._log("종료를 위해 진행 중인 스캐너 통신을 취소하고 종료를 기다립니다...")
+            for thread in running_threads:
+                thread.finished.connect(self._finish_close_when_idle)
+                thread.cancel()
+            return
+        if self._export_worker and self._export_worker.isRunning():
+            self._export_worker.stop()
+            self._export_worker.wait(5000)
+        if self._preview_worker and self._preview_worker.isRunning():
+            self._preview_worker.stop()
+            self._preview_worker.wait(5000)
+        try:
+            self.real_scanner.close()
+        except Exception:
+            pass
+        super().closeEvent(event)
+
+    def _finish_close_when_idle(self) -> None:
+        if not self._close_pending:
+            return
+        if any(
+            thread is not None and thread.isRunning()
+            for thread in (self._worker, self._poll_worker)
+        ):
+            return
+        self._close_pending = False
+        QTimer.singleShot(0, self.close)
+
+    def _on_about_clicked(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("정보 / 라이선스 — Scan Studio for coolscan")
+        dlg.resize(640, 500)
+        dlg.setStyleSheet(DARK_STYLESHEET)
+
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(10)
+
+        browser = QTextBrowser(dlg)
+        browser.setOpenExternalLinks(True)
+        browser.setStyleSheet(
+            "QTextBrowser { background-color: #111419; border: 1px solid #2e3645; "
+            "border-radius: 6px; padding: 12px; color: #e6ebf2; font-size: 12px; }"
+        )
+        browser.setHtml(
+            """
+            <h2 style="margin-top:0; color:#93c5fd;">Scan Studio for coolscan <span style="font-size:13px; color:#9ca7b8;">v1.0.0</span></h2>
+            <p><b>Supported Verified Scanners:</b><br>
+            • Coolscan V ED (LS-50 · USB)<br>
+            • Coolscan 4000 ED (LS-4000 · FireWire)<br>
+            • SA-21 35mm Strip Film Adapter</p>
+
+            <p><b>Copyright &amp; License:</b><br>
+            Copyright (C) 2026 presstheshutter<br>
+            License: GNU General Public License v3.0 or later (<code>GPL-3.0-or-later</code>)</p>
+
+            <hr style="border: 0; border-top: 1px solid #2b3240;">
+            <h3 style="color:#93c5fd;">Independent Project &amp; Trademark Disclaimer</h3>
+            <p>This software is an independent open-source project and is not affiliated with,
+            sponsored by, or endorsed by any scanner manufacturer. All product designations and
+            model names belong to their respective owners and are used solely for hardware
+            compatibility identification.</p>
+
+            <hr style="border: 0; border-top: 1px solid #2b3240;">
+            <h3 style="color:#93c5fd;">Third-Party Open-Source Notices</h3>
+            <ul>
+              <li><b>PyQt5 / Qt 5</b> — GPL v3 / LGPL v3</li>
+              <li><b>NumPy</b> — BSD-3-Clause</li>
+              <li><b>OpenCV (opencv-python)</b> — Apache 2.0</li>
+              <li><b>Pillow</b> — MIT-CMU</li>
+              <li><b>SANE Project</b> — Protocol reference acknowledgement (GPL v2+ / SANE exception)</li>
+            </ul>
+            <p style="color:#9ca7b8;">전체 라이선스 및 고지 문서는 배포 패키지의 <code>LICENSE</code>, <code>NOTICE</code>, <code>THIRD_PARTY_LICENSES.md</code> 파일을 참고하세요.</p>
+            """
+        )
+        lay.addWidget(browser, stretch=1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_close = QPushButton("닫기")
+        btn_close.setMinimumWidth(90)
+        btn_close.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
+
+        dlg.exec_()
