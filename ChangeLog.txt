@@ -1,5 +1,15 @@
 # Scan Studio for coolscan ChangeLog
 
+## [v1.0.1] - 2026-12-09
+### Fixed / Added
+- **Windows 10 호환성 및 무음 종료 방지 (`main.py`, `requirements.txt`)**:
+  - 최상위 실행 진입점(`main.py`)에 표준 라이브러리 전용 단계별 시작 진단 로거(`logs/startup_diag.log` 및 쓰기 불가 시 `%TEMP%\ScanStudioForCoolscan_logs\startup_diag.log`), `faulthandler` 네이티브 크래시 덤프, `sys.excepthook` 및 Windows 기본 오류 팝업(`MessageBoxW`)을 추가했습니다.
+  - `IsProcessorFeaturePresent(40)`으로 AVX2 미지원 CPU(예: 3세대 Ivy Bridge `i7-3770` 등)를 사전 감지하면 NumPy/OpenCV/OpenBLAS의 AVX2·FMA3·AVX512 디스패치를 자동으로 비활성화(`NPY_DISABLE_CPU_FEATURES`, `OPENCV_CPU_DISABLE`, `OPENBLAS_CORETYPE=SANDYBRIDGE`)하도록 보강했습니다.
+  - `requirements.txt`를 `opencv-python`에서 `opencv-python-headless`로 전환해 불필요한 Windows Media Foundation/HighGUI 의존성을 제거했습니다.
+- **VC++ 런타임 동봉 및 포터블 ZIP 배포 추가 (`build_exe.bat`, `.github/workflows/release.yml`, `README.md`)**:
+  - PyInstaller 빌드 시 `msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`을 번들 루트에 포함하도록 보강했습니다.
+  - GitHub Releases에 기존 `--onefile` EXE 외에 백신 오탐이 적고 즉시 실행되는 `--onedir` 포터블 ZIP(`ScanStudioForCoolscan_v1.0.1_win64_portable.zip`)을 함께 생성·배포하도록 확장했습니다.
+
 ## [v1.0.0] - 2026-12-08
 ### Initial Public Release
 - **검증된 Coolscan 하드웨어 직접 제어 (`coolscan/scanner.py`, `coolscan/transport.py`, `coolscan/usb_transport.py`, `coolscan/scsi_transport.py`, `coolscan/sense_codes.py`)**:

@@ -42,39 +42,71 @@ jobs:
       - name: Generate Windows PE version info
         run: python build_version_info.py --output build/version_info.txt
 
-      - name: Build Windows onefile EXE
+      - name: Build Windows onefile EXE and portable onedir ZIP
         run: |
-          python -m PyInstaller --noconfirm --clean --windowed --onefile `
-            --name "ScanStudioForCoolscan_v$($env:APP_VERSION)" `
-            --version-file "build/version_info.txt" `
-            --add-data "LICENSE;." `
-            --add-data "NOTICE;." `
-            --add-data "THIRD_PARTY_LICENSES.md;." `
-            --hidden-import coolscan.usb_transport `
-            --hidden-import coolscan.scsi_transport `
-            --exclude-module matplotlib --exclude-module scipy --exclude-module pandas `
-            --exclude-module sklearn --exclude-module IPython --exclude-module jupyter `
-            --exclude-module tkinter --exclude-module _tkinter --exclude-module sympy `
-            --exclude-module trimesh --exclude-module onnxruntime --exclude-module fitz `
-            --exclude-module pymupdf --exclude-module build123d --exclude-module OCP `
-            --exclude-module openpyxl --exclude-module networkx --exclude-module pytest `
-            --exclude-module PySide6 --exclude-module PySide2 --exclude-module PyQt6 `
-            main.py
+          $ver = $env:APP_VERSION
+          $commonArgs = @(
+            '--noconfirm', '--clean', '--windowed',
+            '--name', "ScanStudioForCoolscan_v$ver",
+            '--version-file', 'build/version_info.txt',
+            '--add-data', 'LICENSE;.',
+            '--add-data', 'NOTICE;.',
+            '--add-data', 'THIRD_PARTY_LICENSES.md;.',
+            '--hidden-import', 'coolscan.usb_transport',
+            '--hidden-import', 'coolscan.scsi_transport',
+            '--exclude-module', 'matplotlib', '--exclude-module', 'scipy', '--exclude-module', 'pandas',
+            '--exclude-module', 'sklearn', '--exclude-module', 'IPython', '--exclude-module', 'jupyter',
+            '--exclude-module', 'tkinter', '--exclude-module', '_tkinter', '--exclude-module', 'sympy',
+            '--exclude-module', 'trimesh', '--exclude-module', 'onnxruntime', '--exclude-module', 'fitz',
+            '--exclude-module', 'pymupdf', '--exclude-module', 'build123d', '--exclude-module', 'OCP',
+            '--exclude-module', 'openpyxl', '--exclude-module', 'networkx', '--exclude-module', 'pytest',
+            '--exclude-module', 'PySide6', '--exclude-module', 'PySide2', '--exclude-module', 'PyQt6'
+          )
+
+          foreach ($dll in @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+            $dllPath = "C:\Windows\System32\$dll"
+            if (Test-Path $dllPath) {
+              $commonArgs += @('--add-binary', "$dllPath;.")
+            }
+          }
+
+          Write-Host "=== Building onefile EXE ==="
+          python -m PyInstaller --onefile @commonArgs main.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host "=== Building onedir Portable ZIP ==="
+          $portableRoot = "dist/portable"
+          Remove-Item $portableRoot -Recurse -Force -ErrorAction SilentlyContinue
+          python -m PyInstaller --onedir --distpath $portableRoot @commonArgs main.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $portableAppDir = "$portableRoot/ScanStudioForCoolscan_v$ver"
+          Copy-Item 'USER_MANUAL.html', 'LICENSE', 'NOTICE', 'THIRD_PARTY_LICENSES.md' -Destination $portableAppDir -Force
+          $zipPath = "dist/ScanStudioForCoolscan_v${ver}_win64_portable.zip"
+          Compress-Archive -Path $portableAppDir -DestinationPath $zipPath -Force
 
       - name: Verify PE version metadata and compute SHA-256
         run: |
-          $exe = "dist/ScanStudioForCoolscan_v$($env:APP_VERSION).exe"
+          $ver = $env:APP_VERSION
+          $exe = "dist/ScanStudioForCoolscan_v$ver.exe"
+          $zip = "dist/ScanStudioForCoolscan_v${ver}_win64_portable.zip"
           if (-not (Test-Path $exe)) { throw "Missing EXE: $exe" }
+          if (-not (Test-Path $zip)) { throw "Missing Portable ZIP: $zip" }
+
           $vi = (Get-Item $exe).VersionInfo
           Write-Host ($vi | Format-List FileVersion, ProductVersion, ProductName, FileDescription, OriginalFilename, LegalCopyright | Out-String)
-          if (-not $vi.ProductVersion.StartsWith($env:APP_VERSION)) {
+          if (-not $vi.ProductVersion.StartsWith($ver)) {
             throw "ProductVersion mismatch: $($vi.ProductVersion)"
           }
           if ($vi.ProductName -ne 'Scan Studio for coolscan') {
             throw "ProductName mismatch: $($vi.ProductName)"
           }
-          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  ScanStudioForCoolscan_v$($env:APP_VERSION).exe" | Out-File -FilePath "$exe.sha256" -Encoding ascii
+
+          $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$exeHash  ScanStudioForCoolscan_v$ver.exe" | Out-File -FilePath "$exe.sha256" -Encoding ascii
+
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$zipHash  ScanStudioForCoolscan_v${ver}_win64_portable.zip" | Out-File -FilePath "$zip.sha256" -Encoding ascii
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
@@ -83,6 +115,8 @@ jobs:
           path: |
             dist/ScanStudioForCoolscan_v*.exe
             dist/ScanStudioForCoolscan_v*.exe.sha256
+            dist/ScanStudioForCoolscan_v*_win64_portable.zip
+            dist/ScanStudioForCoolscan_v*_win64_portable.zip.sha256
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -91,24 +125,28 @@ jobs:
         run: |
           $ver = $env:APP_VERSION
           $exe = "dist/ScanStudioForCoolscan_v$ver.exe"
-          $sha = "$exe.sha256"
+          $zip = "dist/ScanStudioForCoolscan_v${ver}_win64_portable.zip"
           @"
-          ## Scan Studio for coolscan v$ver (Windows x64 Standalone)
+          ## Scan Studio for coolscan v$ver (Windows x64)
 
-          Python 설치 없이 바로 실행할 수 있는 단일 실행 파일(\`--onefile\`) 배포본입니다.
+          Python 설치 없이 바로 실행할 수 있는 Windows 64-bit 배포본입니다.
+
+          ### 다운로드 선택 가이드
+          - **포터블 ZIP (권장):** \`ScanStudioForCoolscan_v${ver}_win64_portable.zip\` — 압축 해제 후 폴더 내 \`ScanStudioForCoolscan_v$ver.exe\` 실행 (즉시 실행 · 백신 오탐 최소화 · \`USER_MANUAL.html\` 동봉)
+          - **단일 실행 파일:** \`ScanStudioForCoolscan_v$ver.exe\` — 파일 1개로 실행 (\`--onefile\`, 첫 실행 시 임시 폴더 압축 해제로 수 초 소요)
 
           ### 지원 스캐너 (실기 검증 완료)
           - **Coolscan V ED** (\`LS-50\`, USB)
           - **Coolscan 4000 ED** (\`LS-4000\`, FireWire / IEEE 1394)
           - **SA-21** 35mm 자동 필름 스트립 어댑터
 
-          ### 실행 안내
-          - 다운로드 파일: \`ScanStudioForCoolscan_v$ver.exe\`
-          - 무결성 검증용 해시: \`ScanStudioForCoolscan_v$ver.exe.sha256\`
+          ### 실행 및 문제 진단 안내
           - Windows SmartScreen 경고가 표시되는 경우 **추가 정보 → 실행**을 클릭해 주세요.
+          - 일부 백신(AhnLab V3, Windows Defender 등)에서 오탐으로 실행을 막는 경우 **포터블 ZIP**을 사용하거나 해당 폴더/파일을 **백신 예외(허용) 목록**에 추가해 주세요.
+          - 실행 중 오류가 발생하면 실행 파일과 같은 폴더의 \`logs\startup_diag.log\`(또는 \`%TEMP%\ScanStudioForCoolscan_logs\startup_diag.log\`)가 자동 생성됩니다.
 
           ### 라이선스 및 고지
           - GNU General Public License v3.0 or later (\`GPL-3.0-or-later\`)
           - 독립 오픈소스 프로젝트이며 어떠한 스캐너 제조사와도 제휴·보증 관계가 없습니다.
           "@ | Out-File -FilePath "build/release_notes.md" -Encoding utf8
-          gh release create "v$ver" $exe $sha --title "Scan Studio for coolscan v$ver" --notes-file "build/release_notes.md"
+          gh release create "v$ver" $exe "$exe.sha256" $zip "$zip.sha256" --title "Scan Studio for coolscan v$ver" --notes-file "build/release_notes.md"

@@ -33,12 +33,19 @@ if errorlevel 1 (
     exit /b 1
 )
 
+setlocal enabledelayedexpansion
+set "VCRUNTIME_ARGS="
+for %%d in (msvcp140.dll msvcp140_1.dll vcruntime140.dll vcruntime140_1.dll) do (
+    if exist "%SystemRoot%\System32\%%d" set "VCRUNTIME_ARGS=!VCRUNTIME_ARGS! --add-binary "%SystemRoot%\System32\%%d;.""
+)
+
 %PYTHON_CMD% -m PyInstaller --noconfirm --clean --windowed --onefile ^
   --name "ScanStudioForCoolscan_v%APP_VERSION%" ^
   --version-file "build\version_info.txt" ^
   --add-data "LICENSE;." ^
   --add-data "NOTICE;." ^
   --add-data "THIRD_PARTY_LICENSES.md;." ^
+  !VCRUNTIME_ARGS! ^
   --hidden-import coolscan.usb_transport ^
   --hidden-import coolscan.scsi_transport ^
   --exclude-module matplotlib ^
@@ -64,9 +71,11 @@ if errorlevel 1 (
   --exclude-module PyQt6 ^
   main.py
 if errorlevel 1 (
+    endlocal
     pause
     exit /b 1
 )
+endlocal
 echo.
 echo 빌드 완료: dist\ScanStudioForCoolscan_v%APP_VERSION%.exe
 pause
