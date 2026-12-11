@@ -18,7 +18,6 @@ scans/
 outputs/
 docs/
 tools/
-tests/
 reference/
 *.log
 

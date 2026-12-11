@@ -166,8 +166,11 @@ def _estimate_and_align_ir(
         bin_025 = (th_025 > 0.08).astype(np.uint8)
 
         n_cc, _, stats, centroids = cv2.connectedComponentsWithStats(bin_025, connectivity=8)
-        bands: list[list[tuple[float, int, int]]] = [[], [], []]
+        n_col_bands = max(1, min(4, int(round(float(W) / max(1.0, float(H))))))
+        per_band_cap = max(8, int(math.ceil(30.0 / float(n_col_bands))))
+        bands: list[list[tuple[float, int, int]]] = [[] for _ in range(3 * n_col_bands)]
         band_h = max(1.0, float(H) / 3.0)
+        band_w = max(1.0, float(W) / float(n_col_bands))
 
         for idx in range(1, n_cc):
             area = int(stats[idx, cv2.CC_STAT_AREA])
@@ -185,13 +188,14 @@ def _estimate_and_align_ir(
             iy_s = min(max(int(round(cy_s)), 0), h_025 - 1)
             ix_s = min(max(int(round(cx_s)), 0), w_025 - 1)
             score = float(th_025[iy_s, ix_s])
-            b_idx = min(2, max(0, int(r_full / band_h)))
-            bands[b_idx].append((score, r_full, c_full))
+            br = min(2, max(0, int(r_full / band_h)))
+            bc = min(n_col_bands - 1, max(0, int(c_full / band_w)))
+            bands[br * n_col_bands + bc].append((score, r_full, c_full))
 
         candidates: list[tuple[int, int]] = []
         for b_list in bands:
             b_list.sort(key=lambda t: t[0], reverse=True)
-            for _, rf, cf in b_list[:30]:
+            for _, rf, cf in b_list[:per_band_cap]:
                 candidates.append((rf, cf))
 
         reg_info["n_candidates"] = int(len(candidates))
@@ -421,6 +425,7 @@ def _compute_log_density_and_crosstalk(
         lut_ch = (-np.log10(np.clip(dn_grid / base_rgb_dn[ch], 1e-4, 1.0))).astype(np.float32)
         planes.append(lut_ch[rgb_3[..., ch]])
     D_rgb = cv2.merge(planes)
+    del planes
 
     D_ir = ir_aligned.astype(np.float32, copy=False) * np.float32(1.0 / base_ir_dn)
     np.clip(D_ir, np.float32(1e-4), np.float32(1.0), out=D_ir)
@@ -559,68 +564,87 @@ def _compute_oriented_ridge_map(
         u8_half = u8_full
 
     rmap_u8 = np.zeros((H, W2), dtype=np.uint8)
-    cx_half = float(W2) * 0.5
     zero_i16 = int(V3_ZERO_U8)
 
-    left_buf = np.empty((H, W2), dtype=np.uint8)
-    right_buf = np.empty((H, W2), dtype=np.uint8)
-    above_buf = np.empty((H, W2), dtype=np.uint8)
-    below_buf = np.empty((H, W2), dtype=np.uint8)
-
-    for ang in V3_RIDGE_ANGLES:
+    def _process_shear_block(block_u8: np.ndarray, ang: int, s: float) -> np.ndarray:
+        bh_t, bw_t = block_u8.shape[:2]
         if ang != 0:
-            s = float(x_ds) * math.tan(math.radians(float(ang)))
-            m_fwd = np.array([[1.0, 0.0, 0.0], [s, 1.0, -s * cx_half]], dtype=np.float32)
+            pad_y = int(math.ceil(abs(s) * (bw_t * 0.5))) + 2
+            cx_t = float(bw_t) * 0.5
+            m_fwd = np.array([[1.0, 0.0, 0.0], [s, 1.0, float(pad_y) - s * cx_t]], dtype=np.float32)
             warped = cv2.warpAffine(
-                u8_half,
+                block_u8,
                 m_fwd,
-                (W2, H),
+                (bw_t, bh_t + 2 * pad_y),
                 flags=cv2.INTER_LINEAR,
                 borderMode=cv2.BORDER_CONSTANT,
                 borderValue=zero_i16,
             )
         else:
-            warped = u8_half
+            pad_y = 0
+            warped = block_u8
 
+        wh = warped.shape[0]
         bf = cv2.boxFilter(warped, -1, (Lh, 1), borderType=cv2.BORDER_REPLICATE)
 
-        if shift < W2:
-            left_buf[:, shift:] = bf[:, :-shift]
-            left_buf[:, :shift] = V3_ZERO_U8
-            right_buf[:, :-shift] = bf[:, shift:]
-            right_buf[:, -shift:] = V3_ZERO_U8
+        l_buf = np.empty_like(bf)
+        r_buf = np.empty_like(bf)
+        if shift < bw_t:
+            l_buf[:, shift:] = bf[:, :-shift]
+            l_buf[:, :shift] = V3_ZERO_U8
+            r_buf[:, :-shift] = bf[:, shift:]
+            r_buf[:, -shift:] = V3_ZERO_U8
         else:
-            left_buf.fill(V3_ZERO_U8)
-            right_buf.fill(V3_ZERO_U8)
-        split_min = cv2.min(left_buf, right_buf)
+            l_buf.fill(V3_ZERO_U8)
+            r_buf.fill(V3_ZERO_U8)
+        split_min = cv2.min(l_buf, r_buf)
 
-        if flank_dy < H:
-            above_buf[flank_dy:, :] = bf[:-flank_dy, :]
-            above_buf[:flank_dy, :] = V3_ZERO_U8
-            below_buf[:-flank_dy, :] = bf[flank_dy:, :]
-            below_buf[-flank_dy:, :] = V3_ZERO_U8
+        a_buf = np.empty_like(bf)
+        b_buf = np.empty_like(bf)
+        if flank_dy < wh:
+            a_buf[flank_dy:, :] = bf[:-flank_dy, :]
+            a_buf[:flank_dy, :] = V3_ZERO_U8
+            b_buf[:-flank_dy, :] = bf[flank_dy:, :]
+            b_buf[-flank_dy:, :] = V3_ZERO_U8
         else:
-            above_buf.fill(V3_ZERO_U8)
-            below_buf.fill(V3_ZERO_U8)
-        flank = cv2.min(above_buf, below_buf)
+            a_buf.fill(V3_ZERO_U8)
+            b_buf.fill(V3_ZERO_U8)
+        flank = cv2.min(a_buf, b_buf)
 
         flank_pen = ((np.maximum(0, flank.astype(np.int16) - zero_i16) * 4) // 5)
         corr = np.clip(split_min.astype(np.int16) - flank_pen, 0, 255).astype(np.uint8)
 
         if ang != 0:
-            m_inv = np.array([[1.0, 0.0, 0.0], [-s, 1.0, s * cx_half]], dtype=np.float32)
-            corr_back = cv2.warpAffine(
+            m_inv = np.array([[1.0, 0.0, 0.0], [-s, 1.0, s * cx_t - float(pad_y)]], dtype=np.float32)
+            return cv2.warpAffine(
                 corr,
                 m_inv,
-                (W2, H),
+                (bw_t, bh_t),
                 flags=cv2.INTER_LINEAR,
                 borderMode=cv2.BORDER_CONSTANT,
                 borderValue=0,
             )
-        else:
-            corr_back = corr
+        return corr
 
-        cv2.max(rmap_u8, corr_back, dst=rmap_u8)
+    tile_w = 1024
+    tile_ov = max(16, Lh + shift + 8)
+    for ang in V3_RIDGE_ANGLES:
+        s = float(x_ds) * math.tan(math.radians(float(ang)))
+        if ang == 0 or W2 <= tile_w:
+            corr_back = _process_shear_block(u8_half, ang, s)
+            cv2.max(rmap_u8, corr_back, dst=rmap_u8)
+            continue
+
+        x_cur = 0
+        while x_cur < W2:
+            x_end = min(W2, x_cur + tile_w)
+            px0 = max(0, x_cur - tile_ov)
+            px1 = min(W2, x_end + tile_ov)
+            corr_tile = _process_shear_block(u8_half[:, px0:px1], ang, s)
+            keep0 = x_cur - px0
+            keep1 = keep0 + (x_end - x_cur)
+            cv2.max(rmap_u8[:, x_cur:x_end], corr_tile[:, keep0:keep1], dst=rmap_u8[:, x_cur:x_end])
+            x_cur = x_end
 
     if x_ds > 1 or rmap_u8.shape[1] != W:
         rmap_full_u8 = cv2.resize(rmap_u8, (W, H), interpolation=cv2.INTER_LINEAR)
@@ -748,6 +772,7 @@ def _prepare_ir_analysis_impl(
 
     t0 = time.perf_counter()
     cv2.subtract(D_ir_clean, local_bg_D, dst=D_ir_clean)
+    del local_bg_D
     res_D = D_ir_clean
     scale = float(dpi) / 4000.0
     if scale >= 0.4:
@@ -755,6 +780,7 @@ def _prepare_ir_analysis_impl(
         sig_x = max(0.8, 1.8 * scale)
         res_clipped = np.clip(res_D, np.float32(-0.015), np.float32(0.10))
         res_h = cv2.GaussianBlur(res_clipped, (kh, 1), sigmaX=sig_x, sigmaY=0.0, borderType=cv2.BORDER_REPLICATE)
+        del res_clipped
         cv2.max(res_D, res_h, dst=res_h)
         det_pt = res_h
     else:
@@ -854,6 +880,7 @@ def _threshold_hysteresis_v3(
         keep_pt[0] = False
         if np.any(keep_pt):
             m_pt = keep_pt[lbl_pt].astype(np.uint8)
+    del lbl_pt, stats_pt, seed_pt, grow_pt
 
     # Path 2: Long / fine / tapering ridge scratches
     if sens >= 0.55:
@@ -882,6 +909,7 @@ def _threshold_hysteresis_v3(
         keep_r[0] = False
         if np.any(keep_r):
             m_ridge = keep_r[lbl_r].astype(np.uint8)
+    del lbl_r, stats_r, seed_r, grow_r
 
     hyst_mask = ((m_pt > 0) | ((m_ridge > 0) & (res_D > -0.002))).astype(np.uint8)
 
@@ -1164,7 +1192,8 @@ def _restore_density_f32_cc_tight(
     total_pad_area = sum((py1 - py0) * (px1 - px0) for _, _, _, _, py0, py1, px0, px1 in rois)
     t_roi_find = time.perf_counter() - t_roi0
 
-    if len(rois) > 4000 or total_pad_area > int(0.55 * H * W):
+    max_rois = max(4000, int(round(4000.0 * (float(H) * float(W)) / 23_500_000.0)))
+    if len(rois) > max_rois or total_pad_area > int(0.55 * H * W):
         return _restore_density_f32_full_fallback(
             D_rgb, defect_mask, core_mask, res_D, valid_film_mask, dpi, mutate_d_rgb=mutate_d_rgb
         )
@@ -1504,7 +1533,7 @@ def _restore_from_ir_analysis_impl(
         assert isinstance(base_rgb_norm, np.ndarray)
         max_dn = 65535.0 if rgb.dtype == np.uint16 else 255.0
         if need_proj and rgb.shape[:2] != (H, W):
-            cleaned_rgb = rgb.copy()
+            cleaned_rgb = _proj_rgb(rgb, copy_if_same=True)
             m_p = defect_mask_out > 0
             if np.any(m_p):
                 rgb_m = (base_rgb_norm[None, :] * np.power(10.0, -D_out_state[m_p])) * np.float32(max_dn)
@@ -1578,6 +1607,7 @@ def remove_dust_ir_density(
     film_type: str = "color_negative",
     diag: Optional[dict] = None,
     reconstruct_rgb: bool = True,
+    keep_ir_aligned: bool = True,
 ) -> tuple[np.ndarray, Optional[np.ndarray], dict[str, Any]]:
     """Float32 log optical density space v3 IR dust & scratch removal.
 
@@ -1633,7 +1663,7 @@ def remove_dust_ir_density(
         dpi=dpi,
         film_type=film_type,
         diag=diag,
-        keep_ir_aligned=True,
+        keep_ir_aligned=keep_ir_aligned,
     )
     return _restore_from_ir_analysis_impl(
         rgb,
@@ -1642,7 +1672,7 @@ def remove_dust_ir_density(
         diag=diag,
         reconstruct_rgb=reconstruct_rgb,
         target_max_dim=None,
-        mutate_d_rgb=(not reconstruct_rgb),
+        mutate_d_rgb=True,
     )
 
 
@@ -1688,7 +1718,7 @@ def apply_unsharp_mask(pos: np.ndarray, amount: float, in_place: bool = False) -
     lum = cv2.transform(out, m_lum)
     if lum.ndim == 3:
         lum = lum[..., 0]
-    sigma = float(np.clip(max(out.shape[0], out.shape[1]) / 2600.0, 0.8, 2.2))
+    sigma = float(np.clip(min(out.shape[0], out.shape[1]) / 1733.0, 0.8, 2.2))
     blurred = cv2.GaussianBlur(lum, (0, 0), sigmaX=sigma, sigmaY=sigma)
     detail = lum - blurred
     coring = np.abs(detail)
@@ -1873,6 +1903,7 @@ def _develop_to_pos_f32(
                 planes.append(lut_c[i0] + frac * dlut_c[i0])
 
         pos = cv2.merge(planes)
+        del planes
 
         if film_type == "bw_negative":
             lum = cv2.transform(pos, np.array([[0.299, 0.587, 0.114]], dtype=np.float32))
@@ -2069,11 +2100,18 @@ def save_image(rgb: np.ndarray, path: str, dpi: int = 4000, jpeg_quality: int = 
     if ext in ("tif", "tiff"):
         # Encode 16-bit or 8-bit BGR via OpenCV imencode so Korean/Unicode paths work reliably
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        ok, encoded = cv2.imencode(".tiff", bgr)
+        tiff_params = [
+            cv2.IMWRITE_TIFF_COMPRESSION, 1,
+            cv2.IMWRITE_TIFF_RESUNIT, 2,
+            cv2.IMWRITE_TIFF_XDPI, int(max(1, dpi)),
+            cv2.IMWRITE_TIFF_YDPI, int(max(1, dpi)),
+        ]
+        ok, encoded = cv2.imencode(".tiff", bgr, tiff_params)
+        del bgr
         if not ok:
             raise RuntimeError(f"TIFF 인코딩 실패: {path}")
         with open(path, "wb") as f:
-            f.write(encoded.tobytes())
+            f.write(memoryview(encoded))
     else:
         rgb8 = (rgb >> 8).astype(np.uint8) if rgb.dtype == np.uint16 else rgb
         pil_img = Image.fromarray(rgb8, mode="RGB")

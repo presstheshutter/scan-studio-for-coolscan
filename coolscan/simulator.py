@@ -2,11 +2,18 @@
 """Deterministic software simulator for Coolscan V ED (LS-50) + SA-21."""
 from __future__ import annotations
 
+from dataclasses import asdict
 import threading
 import time
 from typing import Callable, Optional
 
 import numpy as np
+
+from .panorama import (
+    DEFAULT_MAX_PANORAMA_MM,
+    plan_panorama_tiles_mm,
+    stitch_panorama_tiles,
+)
 
 from .scanner import (
     AdapterInfo,
@@ -34,6 +41,7 @@ class SimulatedCoolscanScanner:
     MAX_X_MM = 25.06
     MAX_Y_MM = 232.0
     MAX_SINGLE_PASS_MM = 37.84
+    MAX_PANORAMA_MM = DEFAULT_MAX_PANORAMA_MM
 
     def __init__(self, strip_length_mm: float = 232.0):
         self.strip_length_mm = strip_length_mm
@@ -129,6 +137,14 @@ class SimulatedCoolscanScanner:
         return self.MAX_SINGLE_PASS_MM
 
     @property
+    def max_panorama_mm(self) -> float:
+        return round(min(float(self.profile.max_panorama_mm), self.strip_length_mm), 2)
+
+    @property
+    def supports_panorama_tiling(self) -> bool:
+        return bool(self.profile.supports_panorama_tiling)
+
+    @property
     def supports_multisampling(self) -> bool:
         return bool(self.profile.supports_multisampling)
 
@@ -164,7 +180,11 @@ class SimulatedCoolscanScanner:
         y_mm: float = 20.0,
         cancel_event: Optional[threading.Event] = None,
     ) -> dict:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
         time.sleep(0.08)
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
         self._af_pos = int(1800 + (y_mm % 40.0) * 3)
         return {"focus_pos": self._af_pos, "x_mm": x_mm, "y_mm": y_mm, "simulated": True}
 
@@ -383,6 +403,9 @@ class SimulatedCoolscanScanner:
             ir_f = 0.89 * (1.0 - 0.85 * defect) + grain * 0.25
             ir_u16 = np.clip(ir_f * 65535.0, 0, 65535).astype(np.uint16)
 
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("스캔이 취소되었습니다.")
+
         if progress_cb:
             progress_cb(1.0, "완료")
 
@@ -409,11 +432,8 @@ class SimulatedCoolscanScanner:
         eff_offset = float(y_offset_mm) if y_offset_mm is not None else self.get_y_offset_mm()
         hw_y_mm = max(0.0, y_mm + eff_offset)
         phys_y_mm = max(0.0, hw_y_mm - self.simulated_strip_drift_mm)
-
-        focus_pos: Optional[int] = None
-        if autofocus_first:
-            af_info = self.autofocus(x_mm + w_mm * 0.5, phys_y_mm + h_mm * 0.5, cancel_event=cancel_event)
-            focus_pos = af_info.get("focus_pos")
+        avail_h_mm = max(1.0, self.strip_length_mm - phys_y_mm)
+        eff_h_mm = min(float(h_mm), avail_h_mm)
 
         effective_samples = (
             int(multisampling)
@@ -421,12 +441,34 @@ class SimulatedCoolscanScanner:
             else 1
         )
 
+        if eff_h_mm > self.max_single_pass_mm + 1e-6 and self.supports_panorama_tiling:
+            return self._scan_panorama_simulated(
+                x_mm=x_mm,
+                y_mm=phys_y_mm,
+                hw_y_mm=hw_y_mm,
+                w_mm=w_mm,
+                h_mm=eff_h_mm,
+                dpi=dpi,
+                bit_depth=bit_depth,
+                include_ir=include_ir,
+                autofocus_first=autofocus_first,
+                effective_samples=effective_samples,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+                t0=t0,
+            )
+
+        focus_pos: Optional[int] = None
+        if autofocus_first:
+            af_info = self.autofocus(x_mm + w_mm * 0.5, phys_y_mm + eff_h_mm * 0.5, cancel_event=cancel_event)
+            focus_pos = af_info.get("focus_pos")
+
         if effective_samples == 1:
             rgb_u16, ir_u16 = self._render_region(
                 x_mm=x_mm,
                 y_mm=phys_y_mm,
                 w_mm=w_mm,
-                h_mm=h_mm,
+                h_mm=eff_h_mm,
                 dpi=dpi,
                 include_ir=include_ir,
                 progress_cb=progress_cb,
@@ -451,7 +493,7 @@ class SimulatedCoolscanScanner:
                     x_mm=x_mm,
                     y_mm=phys_y_mm,
                     w_mm=w_mm,
-                    h_mm=h_mm,
+                    h_mm=eff_h_mm,
                     dpi=dpi,
                     include_ir=include_ir,
                     grain_seed_offset=sample_idx,
@@ -485,20 +527,159 @@ class SimulatedCoolscanScanner:
             rgb_out = rgb_u16
             ir_out = ir_u16
 
+        effective_bpp = self.profile.max_bits if bit_depth > 8 else 8
         return ScanResult(
             rgb=rgb_out,
             ir=ir_out,
             dpi=dpi,
-            bit_depth=bit_depth,
+            bit_depth=effective_bpp,
             width_px=rgb_out.shape[1],
             height_px=rgb_out.shape[0],
             x_mm=x_mm,
             y_mm=hw_y_mm,
             w_mm=w_mm,
-            h_mm=h_mm,
+            h_mm=eff_h_mm,
             elapsed_s=time.perf_counter() - t0,
             focus_pos=focus_pos,
             multisampling=effective_samples,
+        )
+
+    def _scan_panorama_simulated(
+        self,
+        *,
+        x_mm: float,
+        y_mm: float,
+        hw_y_mm: float,
+        w_mm: float,
+        h_mm: float,
+        dpi: int,
+        bit_depth: int,
+        include_ir: bool,
+        autofocus_first: bool,
+        effective_samples: int,
+        cancel_event: Optional[threading.Event],
+        progress_cb: Optional[Callable[[float, str], None]],
+        t0: float,
+    ) -> ScanResult:
+        focus_pos: Optional[int] = None
+        if autofocus_first:
+            if progress_cb:
+                progress_cb(0.04, "파노라마 중앙 오토포커스(AF) 수행 중 (시뮬레이션)...")
+            af_info = self.autofocus(x_mm + w_mm * 0.5, y_mm + h_mm * 0.5, cancel_event=cancel_event)
+            focus_pos = af_info.get("focus_pos")
+
+        tile_plans = plan_panorama_tiles_mm(
+            y_mm=y_mm,
+            h_mm=h_mm,
+            max_tile_h_mm=self.max_single_pass_mm,
+        )
+        n_tiles = len(tile_plans)
+        total_units = n_tiles * effective_samples
+        tiles_rgb: list[np.ndarray] = []
+        tiles_ir: Optional[list[Optional[np.ndarray]]] = [] if include_ir else None
+
+        for ti, plan in enumerate(tile_plans):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
+
+            # Deterministic small mechanical jitter on tiles > 0 to exercise 2D registration
+            jitter_y_mm = 0.0 if ti == 0 else (0.18 if ti % 2 == 1 else -0.14)
+            jitter_x_mm = 0.0 if ti == 0 else (0.06 if ti % 2 == 1 else -0.05)
+            sim_tile_x = max(-1.0, min(self.MAX_X_MM, x_mm + jitter_x_mm))
+            sim_tile_y = max(0.0, plan.req_y_mm + jitter_y_mm)
+
+            sum_rgb: Optional[np.ndarray] = None
+            sum_ir: Optional[np.ndarray] = None
+            for sample_idx in range(effective_samples):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
+                unit_idx = ti * effective_samples + sample_idx
+
+                def pass_cb(frac: float, msg: str, u_idx: int = unit_idx, t_idx: int = ti, s_idx: int = sample_idx) -> None:
+                    if progress_cb:
+                        overall = 0.08 + 0.84 * ((u_idx + frac) / max(1, total_units))
+                        if effective_samples > 1:
+                            p_msg = f"파노라마 타일 {t_idx + 1}/{n_tiles} · 샘플링 {s_idx + 1}/{effective_samples} ({msg})"
+                        else:
+                            p_msg = f"파노라마 타일 {t_idx + 1}/{n_tiles} 스캔 중 ({msg})"
+                        progress_cb(overall, p_msg)
+
+                pass_rgb, pass_ir = self._render_region(
+                    x_mm=sim_tile_x,
+                    y_mm=sim_tile_y,
+                    w_mm=w_mm,
+                    h_mm=plan.req_h_mm,
+                    dpi=dpi,
+                    include_ir=include_ir,
+                    grain_seed_offset=ti * 37 + sample_idx,
+                    progress_cb=pass_cb,
+                    cancel_event=cancel_event,
+                )
+                if effective_samples == 1:
+                    sum_rgb = pass_rgb
+                    sum_ir = pass_ir
+                else:
+                    sum_rgb = pass_rgb.astype(np.float64) if sum_rgb is None else (sum_rgb + pass_rgb)
+                    if pass_ir is not None:
+                        sum_ir = pass_ir.astype(np.float64) if sum_ir is None else (sum_ir + pass_ir)
+
+            assert sum_rgb is not None
+            if effective_samples > 1:
+                tile_rgb = np.rint(sum_rgb / effective_samples).clip(0, 65535).astype(np.uint16)
+                tile_ir = (
+                    np.rint(sum_ir / effective_samples).clip(0, 65535).astype(np.uint16)
+                    if sum_ir is not None
+                    else None
+                )
+            else:
+                tile_rgb = sum_rgb
+                tile_ir = sum_ir
+
+            if bit_depth <= 8:
+                tile_rgb = (tile_rgb >> 8).astype(np.uint8)
+                tile_ir = (tile_ir >> 8).astype(np.uint8) if tile_ir is not None else None
+
+            tiles_rgb.append(tile_rgb)
+            if tiles_ir is not None:
+                tiles_ir.append(tile_ir)
+
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
+
+        if progress_cb:
+            progress_cb(0.94, "파노라마 타일 2D 정합 및 무이음새 병합 중...")
+
+        expected_overlaps_px = [
+            int(round(p.expected_overlap_prev_mm * dpi / 25.4))
+            for p in tile_plans[1:]
+        ]
+        full_rgb, full_ir, seam_stats = stitch_panorama_tiles(
+            tiles_rgb=tiles_rgb,
+            tiles_ir=tiles_ir,
+            expected_overlaps_px=expected_overlaps_px,
+            dpi=dpi,
+        )
+
+        if progress_cb:
+            progress_cb(1.0, "파노라마 스캔 완료")
+
+        effective_bpp = self.profile.max_bits if bit_depth > 8 else 8
+        return ScanResult(
+            rgb=full_rgb,
+            ir=full_ir,
+            dpi=dpi,
+            bit_depth=effective_bpp,
+            width_px=int(full_rgb.shape[1]),
+            height_px=int(full_rgb.shape[0]),
+            x_mm=x_mm,
+            y_mm=hw_y_mm,
+            w_mm=full_rgb.shape[1] * 25.4 / dpi,
+            h_mm=full_rgb.shape[0] * 25.4 / dpi,
+            elapsed_s=time.perf_counter() - t0,
+            focus_pos=focus_pos,
+            multisampling=effective_samples,
+            tile_count=n_tiles,
+            stitch_info={"seams": [asdict(s) for s in seam_stats]},
         )
 
     def calibrate_strip_y_offset(
@@ -538,6 +719,8 @@ class SimulatedCoolscanScanner:
         best_conf = 0.0
         last_frame_idx = candidates[0][0]
         for idx, (frame_idx, probe_y_req, probe_h_mm) in enumerate(candidates):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("사용자 요청으로 작업이 중단되었습니다.")
             last_frame_idx = frame_idx
 
             def _probe_cb(frac: float, msg: str, c_idx: int = idx, f_num: int = frame_idx) -> None:

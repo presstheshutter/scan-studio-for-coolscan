@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import struct
 import sys
 import threading
@@ -19,6 +19,13 @@ try:
 except Exception:  # pragma: no cover
     cv2 = None
 
+from .panorama import (
+    DEFAULT_MAX_PANORAMA_MM,
+    SeamStitchStats,
+    plan_panorama_tiles_mm,
+    shift_ccd_axis,
+    stitch_panorama_tiles,
+)
 from .processing import compute_raw_ir_stats
 from .sense_codes import SenseInfo
 from .transport import (
@@ -205,6 +212,8 @@ class ScannerProfile:
     get_window_includes_ir: bool = False
     set_window_ctrl_byte: int = 0x80
     supports_multisampling: bool = False
+    supports_panorama_tiling: bool = True
+    max_panorama_mm: float = DEFAULT_MAX_PANORAMA_MM
 
     @classmethod
     def for_model(cls, product: str) -> "ScannerProfile":
@@ -222,6 +231,8 @@ class ScannerProfile:
                 get_window_includes_ir=False,
                 set_window_ctrl_byte=0x80,
                 supports_multisampling=True,
+                supports_panorama_tiling=True,
+                max_panorama_mm=DEFAULT_MAX_PANORAMA_MM,
             )
         if not p or re.search(r"\bLS-50\b", p) or "V ED" in p:
             return cls(
@@ -236,6 +247,8 @@ class ScannerProfile:
                 get_window_includes_ir=False,
                 set_window_ctrl_byte=0x80,
                 supports_multisampling=False,
+                supports_panorama_tiling=True,
+                max_panorama_mm=DEFAULT_MAX_PANORAMA_MM,
             )
         raise ValueError(
             f"지원하지 않는 스캐너 모델입니다: {product} "
@@ -290,6 +303,7 @@ class CoolscanScanner:
     SLOT_N_Y_CORR_MUD = 236  # +1.50 mm, measured F2..F6 constant offset (F1 = 0)
     SLOT_MAX_H_MUD = 5959
     MAX_SINGLE_PASS_MM = round(SLOT_MAX_H_MUD * 25.4 / MUD, 2)  # 37.84 mm
+    MAX_PANORAMA_MM = DEFAULT_MAX_PANORAMA_MM
     MAX_SLOTS = 6
 
 # 모델별 프리뷰 좌표 대비 고해상도 스캔 Y축 오프셋 (mm)
@@ -299,6 +313,7 @@ class CoolscanScanner:
     LS50_OVERVIEW_LINE_PITCH_MUD = MUD / _VED_OVERVIEW_DPI
     # LS-50 본스캔 이송 원점(hw_y) 배율 보정 (명령 대비 실제 이송비 ~0.981 → 1.0195x; F2~F6 누적 앞당김 보정)
     LS50_Y_SCALE = 1.0195
+    LS50_MAX_BASE_MUD = 2500
 
     def _log_debug(self, func_name: str, details: dict) -> None:
         """Write detailed scan/hardware operation log to logs/scan_debug.log without locking."""
@@ -329,6 +344,15 @@ class CoolscanScanner:
     @property
     def max_single_pass_mm(self) -> float:
         return round(self.profile.slot_max_h_mud * 25.4 / self.profile.mud, 2)
+
+    @property
+    def max_panorama_mm(self) -> float:
+        max_strip_mm = self.profile.max_slots * self.profile.slot_pitch_mud * 25.4 / self.profile.mud
+        return round(min(float(self.profile.max_panorama_mm), max_strip_mm), 2)
+
+    @property
+    def supports_panorama_tiling(self) -> bool:
+        return bool(self.profile.supports_panorama_tiling)
 
     class ScannerSenseError(RuntimeError):
         """RuntimeError carrying decoded SCSI SenseInfo for structured handling."""
@@ -613,12 +637,13 @@ class CoolscanScanner:
                 profile.slot_pitch_mud = int(round(resx_max * 1.5))
             if 1000 <= boundaryx <= 10000:
                 profile.max_x_mud = boundaryx
-            if 1000 <= boundaryy <= 15000:
+            if 1000 <= boundaryy <= 20000:
                 profile.slot_max_h_mud = boundaryy
             if 8 <= maxbits <= 16:
                 profile.max_bits = maxbits
             if 1 <= c1[74] <= 40:
                 profile.max_slots = int(c1[74])
+            profile.slot_pitch_mud = max(profile.slot_pitch_mud, profile.slot_max_h_mud)
 
         self.profile = profile
         self._profile_loaded = True
@@ -830,9 +855,11 @@ class CoolscanScanner:
         slot_pitch_mud: int,
     ) -> list[tuple[int, int]]:
         """Build 6-slot LS-50 boundary ranges anchored near y=0 when hw_y falls just below a 6000-MUD slot boundary."""
-        slot_idx = min(max_slots - 1, hw_y_start_mud // slot_pitch_mud)
-        base = max(0, hw_y_start_mud - slot_idx * slot_pitch_mud)
-        if base <= 2500:
+        hw_y = max(0, int(hw_y_start_mud))
+        slot_idx = min(max_slots - 1, hw_y // slot_pitch_mud)
+        raw_base = max(0, hw_y - slot_idx * slot_pitch_mud)
+        if raw_base <= CoolscanScanner.LS50_MAX_BASE_MUD or slot_idx >= max_slots - 1:
+            base = min(CoolscanScanner.LS50_MAX_BASE_MUD, raw_base)
             return [
                 (base + i * slot_pitch_mud, base + (i + 1) * slot_pitch_mud - 1)
                 for i in range(max_slots)
@@ -1398,8 +1425,10 @@ class CoolscanScanner:
 
     @staticmethod
     def _is_end_of_film_sense(sense: SenseInfo) -> bool:
-        return (sense.sense_key == 0x02 and sense.asc == 0x3A) or (
-            sense.sense_key == 0x09 and sense.asc == 0x80 and sense.ascq == 0x01
+        return (
+            (sense.sense_key == 0x02 and sense.asc == 0x3A)
+            or (sense.sense_key == 0x09 and sense.asc == 0x80 and sense.ascq in (0x01, 0x02))
+            or (sense.sense_key == 0x03 and sense.asc == 0x3B and sense.ascq in (0x00, 0x0E))
         )
 
     def _scan_single_tile(
@@ -1592,18 +1621,157 @@ class CoolscanScanner:
         h_mud = max(16, int(round(h_mm * mud / 25.4)))
         return pitch, real_dpi, x_off_mud, y_off_mud, lw, h_mud
 
+    @staticmethod
+    def _build_ls4000_tile_boundaries(
+        hw_y_start_mud: int,
+        tile_h_mud: int,
+        max_slots: int,
+        slot_pitch_mud: int,
+    ) -> Optional[list[tuple[int, int]]]:
+        """Build shifted monotonic SA-21 boundaries for LS-4000 when a tile/AE window crosses a 6000-MUD slot edge."""
+        if max_slots <= 1:
+            return None
+        y0 = max(0, int(hw_y_start_mud))
+        y1 = y0 + max(2, int(tile_h_mud)) - 1
+        slot_idx = min(max_slots - 1, y0 // slot_pitch_mud)
+        slot_start = slot_idx * slot_pitch_mud
+        slot_end = (slot_idx + 1) * slot_pitch_mud - 1
+        if y0 >= slot_start and y1 <= slot_end:
+            return None
+
+        max_end = max_slots * slot_pitch_mud - 1
+        base = max(0, y0 - slot_idx * slot_pitch_mud)
+        if base <= 2500 and slot_idx < max_slots - 1:
+            return [
+                (base + i * slot_pitch_mud, min(max_end, base + (i + 1) * slot_pitch_mud - 1))
+                for i in range(max_slots)
+            ]
+
+        target_slot = min(max_slots - 1, max(1, (y0 + slot_pitch_mud - 1) // slot_pitch_mud))
+        starts = [0]
+        for i in range(1, target_slot):
+            s_i = (y0 * i) // target_slot
+            s_i = max(starts[-1] + 7, min(y0 - 7 * (target_slot - i), s_i))
+            starts.append(s_i)
+        starts.append(min(y0, max_end - (max_slots - 1 - target_slot) * 7))
+        for j in range(target_slot + 1, max_slots):
+            rem_slots = max_slots - 1 - j
+            s_j = min(max_end - rem_slots * 7, starts[-1] + slot_pitch_mud)
+            s_j = max(starts[-1] + 7, s_j)
+            starts.append(s_j)
+
+        ranges: list[tuple[int, int]] = []
+        for i in range(len(starts) - 1):
+            ranges.append((starts[i], starts[i + 1] - 1))
+        ranges.append((starts[-1], min(max_end, starts[-1] + slot_pitch_mud - 1)))
+        return ranges
+
+    def _apply_tile_transport_boundaries(
+        self,
+        hw_y_start_mud: int,
+        tile_h_mud: int,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> list[int]:
+        """Configure SA-21 slot boundaries (and 0x8F table on LS-50) for a given hardware Y window."""
+        if self.profile.model_key == "LS-50":
+            ls50_ranges = self._build_ls50_frame_table(
+                hw_y_start_mud,
+                self.profile.max_slots,
+                self.profile.slot_pitch_mud,
+            )
+            s_bd = self._retry_on_ua(
+                lambda: self.set_strip_boundaries(
+                    max_x_mud=self.profile.max_x_mud,
+                    frame_ranges_mud=ls50_ranges,
+                )
+            )
+            if not s_bd.is_ok:
+                try:
+                    self.abort()
+                    self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
+                except InterruptedError:
+                    raise
+                except Exception:
+                    pass
+                s_bd = self._retry_on_ua(
+                    lambda: self.set_strip_boundaries(
+                        max_x_mud=self.profile.max_x_mud,
+                        frame_ranges_mud=ls50_ranges,
+                    )
+                )
+            if not s_bd.is_ok:
+                raise self.ScannerSenseError(s_bd, f"SET BOUNDARY 실패: {s_bd.summary_ko()}")
+            starts = [y0 for y0, _ in ls50_ranges]
+            s_8f = self._retry_on_ua(lambda: self.set_frame_table_8f(starts))
+            if not s_8f.is_ok:
+                try:
+                    self.abort()
+                    self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
+                except InterruptedError:
+                    raise
+                except Exception:
+                    pass
+                s_8f = self._retry_on_ua(lambda: self.set_frame_table_8f(starts))
+            if not s_8f.is_ok:
+                raise self.ScannerSenseError(s_8f, f"SET FRAME TABLE(0x8F) 실패: {s_8f.summary_ko()}")
+            return starts
+
+        custom_ranges = self._build_ls4000_tile_boundaries(
+            hw_y_start_mud,
+            tile_h_mud,
+            self.profile.max_slots,
+            self.profile.slot_pitch_mud,
+        )
+        if custom_ranges is None:
+            s_bd = self._retry_on_ua(
+                lambda: self.set_strip_boundaries(
+                    n_frames=self.profile.max_slots,
+                    frame_step_mud=self.profile.slot_pitch_mud,
+                    max_x_mud=self.profile.max_x_mud,
+                    base_offset_mud=0,
+                )
+            )
+            starts = [i * self.profile.slot_pitch_mud for i in range(self.profile.max_slots)]
+        else:
+            s_bd = self._retry_on_ua(
+                lambda: self.set_strip_boundaries(
+                    max_x_mud=self.profile.max_x_mud,
+                    frame_ranges_mud=custom_ranges,
+                )
+            )
+            starts = [y0 for y0, _ in custom_ranges]
+        if not s_bd.is_ok:
+            try:
+                self.abort()
+                self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
+            except InterruptedError:
+                raise
+            except Exception:
+                pass
+            if custom_ranges is None:
+                s_bd = self._retry_on_ua(
+                    lambda: self.set_strip_boundaries(
+                        n_frames=self.profile.max_slots,
+                        frame_step_mud=self.profile.slot_pitch_mud,
+                        max_x_mud=self.profile.max_x_mud,
+                        base_offset_mud=0,
+                    )
+                )
+            else:
+                s_bd = self._retry_on_ua(
+                    lambda: self.set_strip_boundaries(
+                        max_x_mud=self.profile.max_x_mud,
+                        frame_ranges_mud=custom_ranges,
+                    )
+                )
+        if not s_bd.is_ok:
+            raise self.ScannerSenseError(s_bd, f"SET BOUNDARY 실패: {s_bd.summary_ko()}")
+        return starts
+
+    @staticmethod
     def _shift_ccd_axis(arr: np.ndarray, dx: int) -> np.ndarray:
         """Shift array along CCD width axis (axis=1) by dx pixels with edge-replicate padding."""
-        if dx == 0:
-            return arr
-        pad_w = abs(int(dx))
-        width = arr.shape[1]
-        if arr.ndim == 3:
-            padded = np.pad(arr, ((0, 0), (pad_w, pad_w), (0, 0)), mode="edge")
-        else:
-            padded = np.pad(arr, ((0, 0), (pad_w, pad_w)), mode="edge")
-        start = pad_w - int(dx)
-        return np.ascontiguousarray(padded[:, start : start + width])
+        return shift_ccd_axis(arr, dx)
 
     @classmethod
     def _stitch_slot_seam(
@@ -1707,6 +1875,24 @@ class CoolscanScanner:
         pitch, real_dpi, x_off_mud, y_start_mud, lw, h_mud = self._compute_window_geometry(
             x_mm=x_mm, y_mm=y_mm, w_mm=w_mm, h_mm=h_mm, dpi=dpi
         )
+        if h_mud > self.profile.slot_max_h_mud and self.profile.supports_panorama_tiling:
+            return self._scan_panorama_tiled(
+                x_mm=x_mm,
+                y_mm=y_mm,
+                w_mm=w_mm,
+                h_mm=h_mm,
+                dpi=dpi,
+                bit_depth=bit_depth,
+                include_ir=include_ir,
+                autofocus_first=autofocus_first,
+                multisampling=multisampling,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+                skip_ae=skip_ae,
+                y_offset_mm=y_offset_mm,
+                t0=t0,
+            )
+
         max_h_mud = self.profile.slot_max_h_mud
         if h_mud > max_h_mud:
             h_mud = (max_h_mud // pitch) * pitch
@@ -1722,7 +1908,7 @@ class CoolscanScanner:
 
         # 2. LS-50은 슬롯 경계 강제 보정 없이 요청 길이(h_mud) 유지; 7 MUD 단위로 정렬해 0x8F 공식과 일치
         if self.profile.model_key == "LS-50":
-            max_span_mud = (self.profile.max_slots +1) * self.profile.slot_pitch_mud
+            max_span_mud = self.profile.max_slots * self.profile.slot_pitch_mud + self.LS50_MAX_BASE_MUD
             hw_y_start_mud = min(max(0, target_y_mud), max(0, max_span_mud - pitch * 2))
             hw_y_start_mud, _, _ = self._encode_transport_origin(hw_y_start_mud)
             capped_h_mud = min(h_mud, max_h_mud, max(pitch * 2, max_span_mud - hw_y_start_mud))
@@ -1929,6 +2115,356 @@ class CoolscanScanner:
 
         except BaseException as exc:
             self._log_debug("scan_window_error", {"error": repr(exc)})
+            try:
+                self.abort()
+            except Exception:
+                pass
+            try:
+                self.wait_ready(timeout_s=5.0, poll_interval_s=0.1)
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                self.release()
+            except Exception:
+                pass
+
+    def _scan_panorama_tiled(
+        self,
+        x_mm: float,
+        y_mm: float,
+        w_mm: float,
+        h_mm: float,
+        dpi: int = 2000,
+        bit_depth: int = 14,
+        include_ir: bool = True,
+        autofocus_first: bool = False,
+        multisampling: int = 1,
+        cancel_event: Optional[threading.Event] = None,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+        skip_ae: bool = False,
+        y_offset_mm: Optional[float] = None,
+        t0: Optional[float] = None,
+    ) -> ScanResult:
+        """Execute multi-tile seamless panorama scan (>37.84mm) with single center AF/AE lock and raw RGB+IR stitch."""
+        if t0 is None:
+            t0 = time.perf_counter()
+
+        mud = self.profile.mud
+        effective_samples = (
+            int(multisampling)
+            if (self.profile.supports_multisampling and int(multisampling) in (1, 2, 4, 8, 16))
+            else 1
+        )
+        pitch, real_dpi, x_off_mud, _, lw, _ = self._compute_window_geometry(
+            x_mm=x_mm, y_mm=y_mm, w_mm=w_mm, h_mm=h_mm, dpi=dpi
+        )
+
+        max_tile_h_mud = (self.profile.slot_max_h_mud // pitch) * pitch
+        max_tile_h_mm = max_tile_h_mud * 25.4 / mud
+        tile_plans = plan_panorama_tiles_mm(
+            y_mm=y_mm,
+            h_mm=h_mm,
+            max_tile_h_mm=max_tile_h_mm,
+        )
+
+        eff_offset_mm = float(y_offset_mm) if y_offset_mm is not None else self.get_y_offset_mm()
+        y_scale = self.y_scale()
+        if self.profile.model_key == "LS-50":
+            max_span_mud = self.profile.max_slots * self.profile.slot_pitch_mud + self.LS50_MAX_BASE_MUD
+        else:
+            max_span_mud = self.profile.max_slots * self.profile.slot_pitch_mud
+
+        hw_tiles: list[dict] = []
+        for plan in tile_plans:
+            if self.profile.model_key == "LS-50":
+                cal_y_mm = max(0.0, plan.req_y_mm * y_scale + eff_offset_mm)
+                raw_y_mud = min(
+                    max(0, int(round(cal_y_mm * mud / 25.4))),
+                    max(0, max_span_mud - pitch * 2),
+                )
+                hw_y_mud = (raw_y_mud // 7) * 7
+            else:
+                cal_y_mm = max(0.0, plan.req_y_mm + eff_offset_mm)
+                hw_y_mud = min(
+                    max(0, int(round(cal_y_mm * mud / 25.4))),
+                    max(0, max_span_mud - pitch * 2),
+                )
+
+            req_tile_h_mud = max(pitch * 2, (int(round(plan.req_h_mm * mud / 25.4)) // pitch) * pitch)
+            avail_h_mud = max(pitch * 2, ((max_span_mud - hw_y_mud) // pitch) * pitch)
+            hw_h_mud = min(req_tile_h_mud, max_tile_h_mud, avail_h_mud)
+            hw_lh = max(2, hw_h_mud // pitch)
+
+            if hw_tiles:
+                prev = hw_tiles[-1]
+                step_phys_mud = float(hw_y_mud - prev["hw_y_mud"]) / max(1e-6, y_scale)
+                min_new_mud = max(pitch * 16, 64)
+                if step_phys_mud + hw_h_mud <= prev["hw_h_mud"] + min_new_mud:
+                    continue
+                if hw_y_mud >= max_span_mud - pitch * 2:
+                    break
+                expected_ov_mm = max(0.0, (float(prev["hw_h_mud"]) - step_phys_mud) * 25.4 / mud)
+            else:
+                expected_ov_mm = 0.0
+
+            hw_tiles.append({
+                "index": len(hw_tiles),
+                "req_y_mm": plan.req_y_mm,
+                "req_h_mm": plan.req_h_mm,
+                "hw_y_mud": hw_y_mud,
+                "hw_h_mud": hw_h_mud,
+                "hw_lh": hw_lh,
+                "expected_overlap_prev_mm": expected_ov_mm,
+            })
+
+        if not hw_tiles:
+            raise RuntimeError("유효한 파노라마 스캔 타일을 생성하지 못했습니다.")
+
+        pano_start_hw_mud = hw_tiles[0]["hw_y_mud"]
+        pano_end_hw_mud = hw_tiles[-1]["hw_y_mud"] + int(round(hw_tiles[-1]["hw_h_mud"] * y_scale))
+        pano_center_hw_mud = (pano_start_hw_mud + pano_end_hw_mud) // 2
+
+        self._log_debug("scan_panorama_plan", {
+            "model": self.profile.model_key,
+            "requested_mm": f"x={x_mm:.2f}, y={y_mm:.2f}, w={w_mm:.2f}, h={h_mm:.2f}, dpi={dpi}, bpp={bit_depth}",
+            "y_offset_mm": f"{eff_offset_mm:+.2f}",
+            "tile_count": len(hw_tiles),
+            "tiles": [
+                {
+                    "idx": t["index"],
+                    "hw_y_mud": t["hw_y_mud"],
+                    "hw_h_mud": t["hw_h_mud"],
+                    "hw_lh": t["hw_lh"],
+                    "ov_prev_mm": round(t["expected_overlap_prev_mm"], 2),
+                }
+                for t in hw_tiles
+            ],
+        })
+
+        s_res = self._retry_on_ua(self.reserve)
+        if not s_res.is_ok and not s_res.is_unit_attention:
+            raise self.ScannerSenseError(s_res, f"스캐너 점유(RESERVE) 실패: {s_res.summary_ko()}")
+
+        try:
+            s_ms = self._retry_on_ua(lambda: self.mode_select_mud(self.profile.mud))
+            if not s_ms.is_ok:
+                try:
+                    self.abort()
+                    self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
+                except InterruptedError:
+                    raise
+                except Exception:
+                    pass
+                s_ms = self._retry_on_ua(lambda: self.mode_select_mud(self.profile.mud))
+            if not s_ms.is_ok:
+                raise self.ScannerSenseError(s_ms, f"MODE SELECT({self.profile.mud}) 실패: {s_ms.summary_ko()}")
+
+            focus_pos: Optional[int] = None
+            if autofocus_first:
+                if progress_cb:
+                    progress_cb(0.04, "파노라마 중앙 오토포커스(AF) 수행 중...")
+                af_max_y_mud = self.profile.max_slots * self.profile.slot_pitch_mud - 1
+                af_target_mud = min(pano_center_hw_mud, af_max_y_mud)
+                af_win_h = min(max_tile_h_mud, pitch * 200)
+                af_win_y = max(0, min(af_target_mud - af_win_h // 2, af_max_y_mud - af_win_h))
+                if self.profile.model_key == "LS-50":
+                    af_win_y = (af_win_y // 7) * 7
+                self._apply_tile_transport_boundaries(af_win_y, af_win_h, cancel_event=cancel_event)
+                af_y_mm = af_target_mud * 25.4 / mud
+                af_res = self.autofocus(x_mm + w_mm * 0.5, af_y_mm, cancel_event=cancel_event, keep_timeout=True)
+                focus_pos = af_res.get("focus_pos")
+
+            if skip_ae:
+                exposures = (
+                    dict(self._cached_exposures)
+                    if self._cached_exposures
+                    else {1: 120000, 2: 140000, 3: 85000}
+                )
+            else:
+                if progress_cb:
+                    progress_cb(0.09, "파노라마 중앙 30% 자동 노출(AE) 측정 중...")
+                ae_w_mud = min(lw * pitch, max(2 * pitch, (int(round(lw * pitch * 0.30)) // pitch) * pitch))
+                total_pano_h_mud = max(pitch * 2, pano_end_hw_mud - pano_start_hw_mud)
+                ae_h_mud = min(max_tile_h_mud, max(2 * pitch, (int(round(total_pano_h_mud * 0.30)) // pitch) * pitch))
+                ae_x_off = x_off_mud + max(0, (lw * pitch - ae_w_mud) // 2)
+                ae_y_off = min(max(0, pano_center_hw_mud - ae_h_mud // 2), max(0, max_span_mud - ae_h_mud))
+                if self.profile.model_key == "LS-50":
+                    ae_y_off = (ae_y_off // 7) * 7
+                self._apply_tile_transport_boundaries(ae_y_off, ae_h_mud, cancel_event=cancel_event)
+                exposures = self.measure_auto_exposure(
+                    x_off_mud=ae_x_off,
+                    y_off_mud=ae_y_off,
+                    w_mud=ae_w_mud,
+                    h_mud=ae_h_mud,
+                    real_dpi=real_dpi,
+                    cancel_event=cancel_event,
+                )
+
+            n_tiles = len(hw_tiles)
+            total_units = n_tiles * effective_samples
+            tiles_rgb: list[np.ndarray] = []
+            tiles_ir: Optional[list[Optional[np.ndarray]]] = [] if include_ir else None
+
+            for ti, tile in enumerate(hw_tiles):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
+
+                try:
+                    self.wait_ready(timeout_s=30.0, poll_interval_s=0.01, cancel_event=cancel_event)
+                    self._apply_tile_transport_boundaries(
+                        tile["hw_y_mud"],
+                        tile["hw_h_mud"],
+                        cancel_event=cancel_event,
+                    )
+
+                    acc_rgb: Optional[np.ndarray] = None
+                    acc_ir: Optional[np.ndarray] = None
+                    for sample_idx in range(effective_samples):
+                        if cancel_event and cancel_event.is_set():
+                            raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
+
+                        unit_idx = ti * effective_samples + sample_idx
+
+                        def tile_cb(
+                            frac: float,
+                            msg: str,
+                            u_idx: int = unit_idx,
+                            t_idx: int = ti,
+                            s_idx: int = sample_idx,
+                        ) -> None:
+                            if progress_cb:
+                                overall = 0.12 + 0.80 * ((u_idx + frac) / max(1, total_units))
+                                if effective_samples > 1:
+                                    p_msg = f"파노라마 타일 {t_idx + 1}/{n_tiles} · 샘플링 {s_idx + 1}/{effective_samples} ({msg})"
+                                else:
+                                    p_msg = f"파노라마 타일 {t_idx + 1}/{n_tiles} 스캔 중 ({msg})"
+                                progress_cb(overall, p_msg)
+
+                        pass_rgb, pass_ir = self._scan_single_tile(
+                            x_off_mud=x_off_mud,
+                            y_off_mud=tile["hw_y_mud"],
+                            lw=lw,
+                            lh=tile["hw_lh"],
+                            pitch=pitch,
+                            real_dpi=real_dpi,
+                            bit_depth=bit_depth,
+                            include_ir=include_ir,
+                            exposures=exposures,
+                            cancel_event=cancel_event,
+                            progress_cb=tile_cb,
+                        )
+
+                        if effective_samples == 1:
+                            acc_rgb, acc_ir = pass_rgb, pass_ir
+                        else:
+                            if acc_rgb is None:
+                                acc_rgb = pass_rgb.astype(np.uint32)
+                            else:
+                                acc_rgb += pass_rgb
+                            if pass_ir is not None:
+                                if acc_ir is None:
+                                    acc_ir = pass_ir.astype(np.uint32)
+                                else:
+                                    acc_ir += pass_ir
+
+                    if effective_samples > 1:
+                        assert acc_rgb is not None
+                        out_dtype = np.uint16 if bit_depth > 8 else np.uint8
+                        max_val = 65535 if bit_depth > 8 else 255
+                        acc_rgb = np.clip((acc_rgb + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
+                        if acc_ir is not None:
+                            acc_ir = np.clip((acc_ir + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
+
+                    assert acc_rgb is not None
+                    tiles_rgb.append(acc_rgb)
+                    if tiles_ir is not None:
+                        tiles_ir.append(acc_ir)
+                except self.ScannerSenseError as exc:
+                    if ti >= 1 and self._is_end_of_film_sense(exc.sense):
+                        self._log_debug("scan_panorama_eof", {
+                            "stopped_at_tile": ti,
+                            "sense": exc.sense.summary_ko(),
+                        })
+                        try:
+                            self.abort()
+                            self.wait_ready(timeout_s=5.0, poll_interval_s=0.1, cancel_event=cancel_event)
+                        except InterruptedError:
+                            raise
+                        except Exception:
+                            pass
+                        hw_tiles = hw_tiles[:ti]
+                        n_tiles = len(hw_tiles)
+                        break
+                    raise
+
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
+
+            if progress_cb:
+                progress_cb(0.94, "파노라마 타일 2D 정합 및 무이음새 병합 중...")
+
+            expected_overlaps_px = [
+                int(round(t["expected_overlap_prev_mm"] * real_dpi / 25.4))
+                for t in hw_tiles[1:]
+            ]
+            full_rgb, full_ir, seam_stats = stitch_panorama_tiles(
+                tiles_rgb=tiles_rgb,
+                tiles_ir=tiles_ir,
+                expected_overlaps_px=expected_overlaps_px,
+                dpi=real_dpi,
+            )
+
+            self._log_debug("scan_panorama_stitch", {
+                "model": self.profile.model_key,
+                "dpi": real_dpi,
+                "bit_depth": self.profile.max_bits if bit_depth > 8 else 8,
+                "exposures": exposures,
+                "focus_pos": focus_pos,
+                "tile_count": n_tiles,
+                "final_shape": list(full_rgb.shape),
+                "seams": [asdict(s) for s in seam_stats],
+            })
+
+            if full_ir is not None:
+                try:
+                    ir_stats = compute_raw_ir_stats(full_ir)
+                    self._log_debug("scan_window_ir_stats", {
+                        "model": self.profile.model_key,
+                        "dpi": real_dpi,
+                        "bit_depth": self.profile.max_bits if bit_depth > 8 else 8,
+                        "exposures": exposures,
+                        **ir_stats,
+                    })
+                except Exception:
+                    pass
+
+            if progress_cb:
+                progress_cb(1.0, "파노라마 스캔 완료")
+
+            actual_w_mm = full_rgb.shape[1] * 25.4 / real_dpi
+            actual_h_mm = full_rgb.shape[0] * 25.4 / real_dpi
+            effective_bpp = self.profile.max_bits if bit_depth > 8 else 8
+            return ScanResult(
+                rgb=full_rgb,
+                ir=full_ir,
+                dpi=real_dpi,
+                bit_depth=effective_bpp,
+                width_px=int(full_rgb.shape[1]),
+                height_px=int(full_rgb.shape[0]),
+                x_mm=x_off_mud * 25.4 / mud,
+                y_mm=pano_start_hw_mud * 25.4 / mud,
+                w_mm=actual_w_mm,
+                h_mm=actual_h_mm,
+                elapsed_s=time.perf_counter() - t0,
+                focus_pos=focus_pos,
+                multisampling=effective_samples,
+                tile_count=n_tiles,
+                stitch_info={"seams": [asdict(s) for s in seam_stats]},
+            )
+        except BaseException as exc:
+            self._log_debug("scan_panorama_error", {"error": repr(exc)})
             try:
                 self.abort()
             except Exception:
@@ -2383,3 +2919,5 @@ class ScanResult:
     elapsed_s: float = 0.0
     focus_pos: Optional[int] = None
     multisampling: int = 1
+    tile_count: int = 1
+    stitch_info: Optional[dict] = None

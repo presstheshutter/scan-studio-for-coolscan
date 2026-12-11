@@ -3,6 +3,13 @@
 
 __version__ = "1.0.1"
 
+from .panorama import (
+    PanoramaTilePlan,
+    SeamStitchStats,
+    estimate_panorama_tile_count,
+    plan_panorama_tiles_mm,
+    stitch_panorama_tiles,
+)
 from .processing import (
     RenderParams,
     append_scan_debug_log,
@@ -57,6 +64,11 @@ __all__ = [
     "ScannerIdentity",
     "DiagnosticSnapshot",
     "ScanResult",
+    "PanoramaTilePlan",
+    "SeamStitchStats",
+    "estimate_panorama_tile_count",
+    "plan_panorama_tiles_mm",
+    "stitch_panorama_tiles",
     "RenderParams",
     "append_scan_debug_log",
     "compute_raw_ir_stats",
