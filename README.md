@@ -49,9 +49,9 @@
 Python이나 개발 환경을 설치하지 않은 경우에도 **GitHub Releases**에서 단일 실행 파일(`.exe`)을 받아 바로 실행할 수 있습니다.
 
 - **다운로드:** [GitHub Releases 최신 버전](https://github.com/presstheshutter/scan-studio-for-coolscan/releases/latest)
-  - **포터블 ZIP (권장):** `ScanStudioForCoolscan_v1.0.1_win64_portable.zip` (압축 해제 후 실행 — 빠른 기동 및 백신 오탐 최소화, `USER_MANUAL.html` 포함)
-  - **단일 실행 파일:** `ScanStudioForCoolscan_v1.0.1.exe` (파일 1개 실행용)
-- **파일 버전 확인:** 실행 파일 우클릭 → **속성 → 자세히** 탭에서 제품 버전(`1.0.1.0`) 및 저작권 정보를 확인할 수 있습니다.
+  - **포터블 ZIP (권장):** `ScanStudioForCoolscan_v1.1.0_win64_portable.zip` (압축 해제 후 실행 — 빠른 기동 및 백신 오탐 최소화, `USER_MANUAL.html` 포함)
+  - **단일 실행 파일:** `ScanStudioForCoolscan_v1.1.0.exe` (파일 1개 실행용)
+- **파일 버전 확인:** 실행 파일 우클릭 → **속성 → 자세히** 탭에서 제품 버전(`1.1.0.0`) 및 저작권 정보를 확인할 수 있습니다.
 - **무결성 검증:** 함께 제공되는 `.sha256` 파일로 파일 해시를 대조할 수 있습니다.
 - **SmartScreen · 백신(AhnLab V3 등) 차단 안내:**
   - 코드 서명 없는 오픈소스 배포본은 Windows SmartScreen 경고(**추가 정보 → 실행**)가 뜨거나, 일부 백신(**AhnLab V3**, Windows Defender 등)에서 오탐으로 실행을 차단할 수 있습니다.
@@ -68,7 +68,7 @@ python main.py
 ```
 
 - **Windows 간편 실행:** `run_scan_studio.bat`
-- **단일 실행 파일(`.exe`) 빌드:** `build_exe.bat` (PyInstaller 기반 경량 빌드 → `dist\ScanStudioForCoolscan_v1.0.1.exe`, PE 버전 정보 및 VC++ 런타임 DLL 자동 삽입)
+- **단일 실행 파일(`.exe`) 빌드:** `build_exe.bat` (PyInstaller 기반 경량 빌드 → `dist\ScanStudioForCoolscan_v1.1.0.exe`, PE 버전 정보 및 VC++ 런타임 DLL 자동 삽입)
 - **인터랙티브 사용자 매뉴얼:** [USER_MANUAL.html](USER_MANUAL.html) (브라우저에서 바로 여는 오프라인 UI·Y보정·IR·Tab 2 가이드)
 - **변경 이력:** 버전별 업데이트 내역은 [ChangeLog.txt](ChangeLog.txt)를 참고하세요.
 

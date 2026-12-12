@@ -1,6 +1,6 @@
 # Scan Studio for coolscan ChangeLog
 
-## [Unreleased] - 2026-12-12
+## [v1.1.0] - 2026-12-12
 ### Added / Fixed / Changed
 - **다중 타일 무이음새 파노라마 스캔 (`coolscan/panorama.py`, `coolscan/scanner.py`, `coolscan/gui/main_window.py`, `coolscan/gui/strip_canvas.py`)**:
   - `XPan (65mm)` 프리셋 및 `파노라마 모드`(최대 `100.0 mm`)를 추가하고, 자동 오버랩 타일 분할 + 2D 상호상관 정합·이음새 블렌딩(`stitch_panorama_tiles`) 및 정지 스캔라인 감지기(`detect_frozen_scanlines`)를 구현했습니다.
