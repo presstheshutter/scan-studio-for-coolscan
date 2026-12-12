@@ -22,6 +22,7 @@ except Exception:  # pragma: no cover
 from .panorama import (
     DEFAULT_MAX_PANORAMA_MM,
     SeamStitchStats,
+    detect_frozen_scanlines,
     plan_panorama_tiles_mm,
     shift_ccd_axis,
     stitch_panorama_tiles,
@@ -114,6 +115,7 @@ def estimate_y_offset_from_probe(
     min_confidence: float = 0.55,
     min_offset_mm: float = -10.0,
     max_offset_mm: float = 15.0,
+    overview_lead_mm: float = 0.0,
 ) -> tuple[Optional[float], float]:
     """Estimate strip Y offset (mm) by cross-correlating a scan_kind=0x01 probe against the overview."""
     if overview_rgb is None or probe_rgb is None or overview_rgb.size == 0 or probe_rgb.size == 0:
@@ -144,10 +146,11 @@ def estimate_y_offset_from_probe(
     if float(np.std(tpl)) < 0.008:
         return None, 0.0
 
-    r_min = max(0, int(np.floor((float(probe_req_y_mm) - float(search_margin_mm)) / mm_per_px_ov)))
+    center_y_mm = float(probe_req_y_mm) + float(overview_lead_mm)
+    r_min = max(0, int(np.floor((center_y_mm - float(search_margin_mm)) / mm_per_px_ov)))
     r_max_start = min(
         h_ov - tpl_h,
-        int(np.ceil((float(probe_req_y_mm) + float(search_margin_mm)) / mm_per_px_ov)),
+        int(np.ceil((center_y_mm + float(search_margin_mm)) / mm_per_px_ov)),
     )
     if r_max_start < r_min:
         r_min, r_max_start = 0, h_ov - tpl_h
@@ -189,13 +192,149 @@ def estimate_y_offset_from_probe(
             delta = max(-0.5, min(0.5, (y_m1 - y_p1) / denom))
 
     ry_sub = float(ry) + delta
-    matched_y_mm = (float(r_min) + ry_sub) * mm_per_px_ov
+    matched_y_mm = (float(r_min) + ry_sub) * mm_per_px_ov - float(overview_lead_mm)
     offset_mm = float(probe_hw_y_mm) - matched_y_mm * float(y_scale)
 
     conf = float(max_val)
     if conf < float(min_confidence) or not (float(min_offset_mm) <= offset_mm <= float(max_offset_mm)):
         return None, conf
     return round(offset_mm, 2), conf
+
+
+def prepend_leading_edge_to_overview(
+    overview_rgb: np.ndarray,
+    overview_h_mm: float,
+    probe_rgb: np.ndarray,
+    probe_h_mm: float,
+    y_scale: float = 1.0,
+    min_confidence: float = 0.55,
+    min_lead_mm: float = 0.5,
+    max_lead_mm: float = 10.0,
+    template_mm: float = 12.0,
+) -> tuple[Optional[np.ndarray], float, Optional[float], float]:
+    """Align a hw_y=0 probe with the 97-DPI overview and prepend the missing leading edge."""
+    if overview_rgb is None or probe_rgb is None or overview_rgb.size == 0 or probe_rgb.size == 0:
+        return None, 0.0, None, 0.0
+    if overview_h_mm <= 0.0 or probe_h_mm <= 0.0:
+        return None, 0.0, None, 0.0
+
+    h_ov, w_ov = overview_rgb.shape[:2]
+    if h_ov < 24 or w_ov < 10:
+        return None, 0.0, None, 0.0
+
+    mm_per_px_ov = float(overview_h_mm) / float(h_ov)
+    tpl_h = min(h_ov // 2, max(16, int(round(float(template_mm) / mm_per_px_ov))))
+    probe_ov_h = max(tpl_h + 2, int(round(float(probe_h_mm) / mm_per_px_ov)))
+
+    if probe_rgb.ndim == 2:
+        probe_3 = np.repeat(probe_rgb[:, :, None], 3, axis=2)
+    else:
+        probe_3 = probe_rgb[..., :3]
+    probe_f = probe_3.astype(np.float32) * (255.0 / 65535.0) if probe_3.dtype == np.uint16 else probe_3.astype(np.float32)
+
+    if cv2 is not None:
+        probe_resized_f = cv2.resize(probe_f, (w_ov, probe_ov_h), interpolation=cv2.INTER_AREA).astype(np.float32)
+    else:
+        ys_r = np.linspace(0, max(0, probe_f.shape[0] - 1), probe_ov_h).round().astype(np.intp)
+        xs_r = np.linspace(0, max(0, probe_f.shape[1] - 1), w_ov).round().astype(np.intp)
+        probe_resized_f = probe_f[np.ix_(ys_r, xs_r)].astype(np.float32)
+
+    ov_gray = _rgb_to_luma_01(overview_rgb)
+    pr_gray = _rgb_to_luma_01(probe_resized_f)
+
+    max_dx = min(3, max(1, int(w_ov * 0.04)))
+    x0 = max(max_dx, int(w_ov * 0.15))
+    x1 = min(w_ov - max_dx, int(w_ov * 0.85))
+    if (x1 - x0) < 8 or tpl_h < 12 or probe_ov_h <= tpl_h + 2:
+        return None, 0.0, None, 0.0
+
+    ov_tpl = ov_gray[:tpl_h, x0:x1]
+    if float(np.std(ov_tpl)) < 0.008:
+        return None, 0.0, None, 0.0
+
+    max_search_rows = min(probe_ov_h - tpl_h, max(1, int(np.ceil(float(max_lead_mm) / mm_per_px_ov))))
+    hay = pr_gray[: max_search_rows + tpl_h, x0 - max_dx : x1 + max_dx]
+    if hay.shape[0] < tpl_h or hay.shape[1] < (x1 - x0):
+        return None, 0.0, None, 0.0
+
+    if cv2 is not None:
+        res = cv2.matchTemplate(hay.astype(np.float32), ov_tpl.astype(np.float32), cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        rx, ry = int(max_loc[0]), int(max_loc[1])
+    else:
+        n_y = hay.shape[0] - tpl_h + 1
+        n_x = hay.shape[1] - (x1 - x0) + 1
+        tw = x1 - x0
+        tpl_zm = ov_tpl - float(np.mean(ov_tpl))
+        tpl_norm = float(np.sqrt(np.sum(tpl_zm * tpl_zm)))
+        if tpl_norm <= 1e-8:
+            return None, 0.0, None, 0.0
+        res = np.zeros((n_y, n_x), dtype=np.float32)
+        for cy in range(n_y):
+            for cx in range(n_x):
+                patch = hay[cy : cy + tpl_h, cx : cx + tw]
+                p_zm = patch - float(np.mean(patch))
+                denom = float(np.sqrt(np.sum(p_zm * p_zm))) * tpl_norm
+                res[cy, cx] = float(np.sum(p_zm * tpl_zm) / denom) if denom > 1e-8 else 0.0
+        ry, rx = np.unravel_index(int(np.argmax(res)), res.shape)
+        max_val = float(res[ry, rx])
+
+    delta = 0.0
+    if 0 < ry < res.shape[0] - 1:
+        y_m1 = float(res[ry - 1, rx])
+        y_0 = float(res[ry, rx])
+        y_p1 = float(res[ry + 1, rx])
+        denom = 2.0 * (y_m1 - 2.0 * y_0 + y_p1)
+        if abs(denom) > 1e-9:
+            delta = max(-0.5, min(0.5, (y_m1 - y_p1) / denom))
+
+    ry_sub = max(0.0, float(ry) + delta)
+    lead_mm = ry_sub * mm_per_px_ov
+    conf = float(max_val)
+
+    if conf < float(min_confidence) or not (0.0 <= lead_mm <= float(max_lead_mm)):
+        return None, 0.0, None, conf
+
+    measured_offset_mm = round(lead_mm * float(y_scale), 2)
+    if lead_mm < float(min_lead_mm):
+        return None, 0.0, measured_offset_mm, conf
+
+    lead_px_i = max(1, min(probe_ov_h - tpl_h, int(round(ry_sub))))
+    dx_px = int(rx) - max_dx
+    if dx_px != 0:
+        probe_aligned_f = shift_ccd_axis(probe_resized_f, -dx_px).astype(np.float32)
+    else:
+        probe_aligned_f = probe_resized_f
+
+    ov_f = (overview_rgb[..., :3] if overview_rgb.ndim == 3 else np.repeat(overview_rgb[:, :, None], 3, axis=2)).astype(np.float32)
+    if overview_rgb.dtype == np.uint16:
+        ov_f = ov_f * (255.0 / 65535.0)
+
+    ov_ovl = ov_f[:tpl_h, x0:x1]
+    pr_ovl = probe_aligned_f[lead_px_i : lead_px_i + tpl_h, x0:x1]
+    matched_probe_f = probe_aligned_f[: lead_px_i + tpl_h].copy()
+    for ch in range(3):
+        std_pr = float(np.std(pr_ovl[..., ch]))
+        std_ov = float(np.std(ov_ovl[..., ch]))
+        gain = float(np.clip(std_ov / std_pr, 0.35, 2.8)) if std_pr > 1.5 else 1.0
+        mean_pr = float(np.mean(pr_ovl[..., ch]))
+        mean_ov = float(np.mean(ov_ovl[..., ch]))
+        matched_probe_f[..., ch] = (matched_probe_f[..., ch] - mean_pr) * gain + mean_ov
+
+    lead_part_f = matched_probe_f[:lead_px_i]
+    ov_blended_f = ov_f.copy()
+    blend_px = min(3, lead_px_i, tpl_h)
+    if blend_px > 0:
+        alpha = (np.arange(1, blend_px + 1, dtype=np.float32) / float(blend_px + 1))[:, None, None]
+        ov_blended_f[:blend_px] = (
+            (1.0 - alpha) * matched_probe_f[lead_px_i : lead_px_i + blend_px]
+            + alpha * ov_f[:blend_px]
+        )
+
+    merged_f = np.concatenate([lead_part_f, ov_blended_f], axis=0)
+    merged_u8 = np.ascontiguousarray(np.clip(np.rint(merged_f), 0.0, 255.0).astype(np.uint8))
+    prepended_mm = float(lead_px_i) * mm_per_px_ov
+    return merged_u8, round(prepended_mm, 3), measured_offset_mm, conf
 
 @dataclass
 class ScannerProfile:
@@ -307,7 +446,7 @@ class CoolscanScanner:
     MAX_SLOTS = 6
 
 # 모델별 프리뷰 좌표 대비 고해상도 스캔 Y축 오프셋 (mm)
-    LS4000_Y_OFFSET_MM = -1.50
+    LS4000_Y_OFFSET_MM = 3.80
     LS50_Y_OFFSET_MM = 1.5  # LS-50 실측하면서 조정할 값
     # LS-50 97 DPI 연속 오버뷰 물리 라인 피치 (gw1=97x97 DPI 기준 4000/97 ≈ 41.2371 MUD/line; 프리뷰 가로 늘어남 방지)
     LS50_OVERVIEW_LINE_PITCH_MUD = MUD / _VED_OVERVIEW_DPI
@@ -366,6 +505,7 @@ class CoolscanScanner:
         self._auto_transport = transport is None
         self._cached_exposures: Optional[dict[int, int]] = None
         self._y_offset_override_mm: Optional[float] = None
+        self._overview_lead_mm: float = 0.0
         if transport is not None and transport.summary is not None:
             self.profile = ScannerProfile.for_model(
                 transport.summary.product_code or transport.summary.model_name
@@ -409,6 +549,7 @@ class CoolscanScanner:
         self._profile_loaded = False
         self._identity = None
         self._adapter = None
+        self._overview_lead_mm = 0.0
 
     def display_model_name(self) -> str:
         if self._identity is not None and self._identity.product:
@@ -425,6 +566,7 @@ class CoolscanScanner:
     def clear_exposure_cache(self) -> None:
         """Clear cached per-channel auto-exposure values (e.g., on film swap)."""
         self._cached_exposures = None
+        self._overview_lead_mm = 0.0
 
     def poll_film_state(self) -> tuple[bool, bool, SenseInfo]:
         """Lightweight read-only TUR poll returning (film_ready, media_changed, sense)."""
@@ -461,6 +603,7 @@ class CoolscanScanner:
         self._profile_loaded = False
         self._identity = None
         self._adapter = None
+        self._overview_lead_mm = 0.0
 
     def cancel_pending_io(self) -> None:
         transport = self._transport
@@ -703,37 +846,101 @@ class CoolscanScanner:
             sense = fn()
         return sense
 
-    def recover_pipe(self) -> None:
-        """Recover transport channel, issue SCSI ABORT (0xC0), and settle TUR."""
-        if self._transport is None or not self._transport.is_open:
+    @staticmethod
+    def _is_command_sequence_error(sense: SenseInfo) -> bool:
+        return sense.sense_key == 0x05 and sense.asc == 0x2C
+
+    def _retry_on_sequence_error(
+        self,
+        fn: Callable[[], SenseInfo],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> SenseInfo:
+        """Execute a control SCSI command and recover once on 0x05/2C/xx command sequence error."""
+        sense = self._retry_on_ua(fn)
+        if self._is_command_sequence_error(sense):
+            try:
+                self.abort()
+                self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
+            except InterruptedError:
+                raise
+            except Exception:
+                pass
+            sense = self._retry_on_ua(fn)
+        return sense
+
+    def _is_cancel_exception(
+        self,
+        exc: BaseException,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        return (
+            isinstance(exc, InterruptedError)
+            or (isinstance(exc, TransportError) and exc.is_aborted)
+            or (cancel_event is not None and cancel_event.is_set())
+        )
+
+    def _cleanup_after_abort(self, needs_transport_recover: bool = False) -> None:
+        """Reset transport if needed, issue SCSI ABORT (0xC0), and settle scanner ready state."""
+        if self._transport is None:
+            return
+        needs_recover = needs_transport_recover or bool(getattr(self._transport, "needs_recovery", False))
+        if needs_recover:
+            self.recover_pipe()
             return
         try:
-            self._transport.recover()
+            self.abort()
+            self.wait_ready(timeout_s=5.0, poll_interval_s=0.1)
+        except TransportError:
+            self.recover_pipe()
         except Exception:
             pass
+
+    def recover_pipe(self) -> None:
+        """Recover transport channel, issue SCSI ABORT (0xC0), and settle TUR."""
+        if self._transport is None:
+            return
+        if self._transport.is_open:
+            try:
+                self._transport.recover()
+            except Exception:
+                pass
+        if not self._transport.is_open:
+            try:
+                self.open()
+            except Exception:
+                return
         self._transport.set_timeouts(read_s=120, write_s=30)
         try:
             self.abort()
         except Exception:
             pass
         try:
-            self.test_unit_ready()
+            self.wait_ready(timeout_s=5.0, poll_interval_s=0.1)
         except Exception:
-            pass
+            try:
+                self.test_unit_ready()
+            except Exception:
+                pass
 
     def _prepare_and_wait_ready(self, cancel_event: Optional[threading.Event] = None) -> None:
         """Open transport, configure timeouts, load profile, and auto-recover once on stale state."""
-        self.open()
-        self.transport.set_timeouts(read_s=120, write_s=30)
         try:
+            self.open()
+            self.transport.set_timeouts(read_s=120, write_s=30)
             self.wait_ready(timeout_s=45.0, cancel_event=cancel_event)
         except self.ScannerSenseError as exc:
             if exc.sense.is_init_required:
                 self.initialize_scanner(cancel_event=cancel_event)
                 self.wait_ready(timeout_s=45.0, cancel_event=cancel_event)
+            elif self._is_command_sequence_error(exc.sense):
+                self._cleanup_after_abort(needs_transport_recover=False)
+                self.wait_ready(timeout_s=45.0, cancel_event=cancel_event)
             else:
                 raise
-        except TransportError:
+        except TransportError as exc:
+            if self._is_cancel_exception(exc, cancel_event):
+                self._cleanup_after_abort(needs_transport_recover=True)
+                raise InterruptedError("사용자 요청으로 작업이 중단되었습니다.") from exc
             self.close()
             self.open()
             self.recover_pipe()
@@ -1026,31 +1233,35 @@ class CoolscanScanner:
     def eject_film(self, cancel_event: Optional[threading.Event] = None) -> None:
         """Eject strip film from SA-21 using RESERVE + 0xE0(0xD0, 13B) + 0xC1 with 0x02/04/02 init recovery."""
         self._cached_exposures = None
-        self.open()
-        self.transport.set_timeouts(read_s=60, write_s=30)
-
+        self._overview_lead_mm = 0.0
+        reserved = False
         try:
-            pre_tur, _ = self._wait_eject_settle(timeout_s=15.0, cancel_event=cancel_event)
-        except TransportError:
-            self.recover_pipe()
-            pre_tur, _ = self._wait_eject_settle(timeout_s=10.0, cancel_event=cancel_event)
+            self.open()
+            self.transport.set_timeouts(read_s=60, write_s=30)
 
-        if pre_tur.is_init_required:
-            pre_tur = self.initialize_scanner(cancel_event=cancel_event)
-
-        s_res = self._retry_on_ua(self.reserve)
-        if not s_res.is_ok and not s_res.is_unit_attention:
             try:
-                self.abort()
-                self._wait_eject_settle(timeout_s=5.0, cancel_event=cancel_event)
-            except InterruptedError:
-                raise
-            except Exception:
-                pass
-            s_res = self._retry_on_ua(self.reserve)
-        reserved = s_res.is_ok
+                pre_tur, _ = self._wait_eject_settle(timeout_s=15.0, cancel_event=cancel_event)
+            except TransportError as exc:
+                if self._is_cancel_exception(exc, cancel_event):
+                    raise InterruptedError("사용자 요청으로 필름 배출이 중단되었습니다.") from exc
+                self.recover_pipe()
+                pre_tur, _ = self._wait_eject_settle(timeout_s=10.0, cancel_event=cancel_event)
 
-        try:
+            if pre_tur.is_init_required:
+                pre_tur = self.initialize_scanner(cancel_event=cancel_event)
+
+            s_res = self._retry_on_ua(self.reserve)
+            if not s_res.is_ok and not s_res.is_unit_attention:
+                try:
+                    self.abort()
+                    self._wait_eject_settle(timeout_s=5.0, cancel_event=cancel_event)
+                except InterruptedError:
+                    raise
+                except Exception:
+                    pass
+                s_res = self._retry_on_ua(self.reserve)
+            reserved = s_res.is_ok
+
             for attempt in (1, 2):
                 s_w = self._retry_on_ua(lambda: self.vendor_write_e0(0xD0, bytes(13)))
                 if not s_w.is_ok:
@@ -1089,7 +1300,7 @@ class CoolscanScanner:
                     s_t = self.vendor_trigger_c1()
 
                 if not s_t.is_ok and not s_t.is_busy_warming_up:
-                    if attempt == 1 and s_t.sense_key == 0x05 and s_t.asc == 0x2C:
+                    if attempt == 1 and self._is_command_sequence_error(s_t):
                         try:
                             self.abort()
                             self._wait_eject_settle(timeout_s=10.0, cancel_event=cancel_event)
@@ -1144,6 +1355,12 @@ class CoolscanScanner:
                         continue
                     return
                 raise self.ScannerSenseError(post_tur, f"필름 배출 실패: {post_tur.summary_ko()}")
+        except BaseException as exc:
+            needs_rec = isinstance(exc, TransportError) or isinstance(exc.__cause__, TransportError)
+            self._cleanup_after_abort(needs_transport_recover=needs_rec)
+            if self._is_cancel_exception(exc, cancel_event) and not isinstance(exc, InterruptedError):
+                raise InterruptedError("사용자 요청으로 필름 배출이 중단되었습니다.") from exc
+            raise
         finally:
             if reserved:
                 try:
@@ -1154,6 +1371,7 @@ class CoolscanScanner:
     def load_film(self, cancel_event: Optional[threading.Event] = None) -> None:
         """Feed/load strip film into SA-21 using Vendor 0xE0(0xD1, 13B zeros) + 0xC1 trigger."""
         self._cached_exposures = None
+        self._overview_lead_mm = 0.0
         self.open()
         self.transport.set_timeouts(read_s=60, write_s=30)
         s_w = self._retry_on_ua(lambda: self.vendor_write_e0(0xD1, bytes(13)))
@@ -1172,50 +1390,73 @@ class CoolscanScanner:
         keep_timeout: bool = False,
     ) -> dict:
         """Run optical autofocus at (x_mm, y_mm) via MODE SELECT -> 0xE0(0xA0) -> 0xC1 -> 0xE1(0xC1)."""
-        self.open()
-        if not keep_timeout:
-            self.transport.set_timeouts(read_s=60, write_s=30)
-        self._ensure_profile()
-        self.wait_ready(timeout_s=45.0, cancel_event=cancel_event)
-        if not keep_timeout:
-            self._retry_on_ua(lambda: self.mode_select_mud(self.profile.mud))
+        try:
+            self.open()
+            if not keep_timeout:
+                self.transport.set_timeouts(read_s=60, write_s=30)
+            self._ensure_profile()
+            self.wait_ready(timeout_s=45.0, cancel_event=cancel_event)
+            if not keep_timeout:
+                s_ms = self._retry_on_sequence_error(
+                    lambda: self.mode_select_mud(self.profile.mud),
+                    cancel_event=cancel_event,
+                )
+                if not s_ms.is_ok:
+                    raise self.ScannerSenseError(s_ms, f"MODE SELECT({self.profile.mud}) 실패: {s_ms.summary_ko()}")
 
-        mud = self.profile.mud
-        max_x = max(1, self.profile.max_x_mud - 1)
-        max_y = max(1, self.profile.max_slots * self.profile.slot_pitch_mud - 1)
-        hw_x_mm = max(0.0, self.max_x_mm - x_mm)
-        x_mud = min(max_x, max(0, int(round(hw_x_mm * mud / 25.4))))
-        y_mud = min(max_y, max(0, int(round(y_mm * mud / 25.4))))
-        payload = b"\x00" + struct.pack(">II", x_mud, y_mud)
-        s_w = self._retry_on_ua(lambda: self.vendor_write_e0(0xA0, payload))
-        if not s_w.is_ok:
-            self._log_debug("autofocus", {
-                "x_mud": x_mud,
-                "y_mud": y_mud,
-                "e0_a0": s_w.summary_ko(),
-            })
-            raise self.ScannerSenseError(s_w, f"AF 위치 설정(0xE0/0xA0) 실패: {s_w.summary_ko()}")
-        s_t = self.vendor_trigger_c1()
-        if not s_t.is_ok and not s_t.is_busy_warming_up:
+            mud = self.profile.mud
+            max_x = max(1, self.profile.max_x_mud - 1)
+            max_y = max(1, self.profile.max_slots * self.profile.slot_pitch_mud - 1)
+            hw_x_mm = max(0.0, self.max_x_mm - x_mm)
+            x_mud = min(max_x, max(0, int(round(hw_x_mm * mud / 25.4))))
+            y_mud = min(max_y, max(0, int(round(y_mm * mud / 25.4))))
+            payload = b"\x00" + struct.pack(">II", x_mud, y_mud)
+
+            s_w = self._retry_on_sequence_error(
+                lambda: self.vendor_write_e0(0xA0, payload),
+                cancel_event=cancel_event,
+            )
+            if not s_w.is_ok:
+                self._log_debug("autofocus", {
+                    "x_mud": x_mud,
+                    "y_mud": y_mud,
+                    "e0_a0": s_w.summary_ko(),
+                })
+                raise self.ScannerSenseError(s_w, f"AF 위치 설정(0xE0/0xA0) 실패: {s_w.summary_ko()}")
+            s_t = self.vendor_trigger_c1()
+            if self._is_command_sequence_error(s_t):
+                self._cleanup_after_abort(needs_transport_recover=False)
+                self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
+                s_w = self._retry_on_ua(lambda: self.vendor_write_e0(0xA0, payload))
+                if not s_w.is_ok:
+                    raise self.ScannerSenseError(s_w, f"AF 위치 설정(0xE0/0xA0) 실패: {s_w.summary_ko()}")
+                s_t = self.vendor_trigger_c1()
+            if not s_t.is_ok and not s_t.is_busy_warming_up:
+                self._log_debug("autofocus", {
+                    "x_mud": x_mud,
+                    "y_mud": y_mud,
+                    "e0_a0": s_w.summary_ko(),
+                    "c1": s_t.summary_ko(),
+                })
+                raise self.ScannerSenseError(s_t, f"AF 실행(0xC1) 실패: {s_t.summary_ko()}")
+            self.wait_ready(timeout_s=45.0, cancel_event=cancel_event)
+
+            data, _ = self.vendor_read_e1(0xC1, alloc_len=13)
+            focus_pos = struct.unpack(">I", data[1:5])[0] if len(data) >= 5 else 0
             self._log_debug("autofocus", {
                 "x_mud": x_mud,
                 "y_mud": y_mud,
                 "e0_a0": s_w.summary_ko(),
                 "c1": s_t.summary_ko(),
+                "focus_pos": focus_pos,
             })
-            raise self.ScannerSenseError(s_t, f"AF 실행(0xC1) 실패: {s_t.summary_ko()}")
-        self.wait_ready(timeout_s=45.0, cancel_event=cancel_event)
-
-        data, _ = self.vendor_read_e1(0xC1, alloc_len=13)
-        focus_pos = struct.unpack(">I", data[1:5])[0] if len(data) >= 5 else 0
-        self._log_debug("autofocus", {
-            "x_mud": x_mud,
-            "y_mud": y_mud,
-            "e0_a0": s_w.summary_ko(),
-            "c1": s_t.summary_ko(),
-            "focus_pos": focus_pos,
-        })
-        return {"focus_pos": focus_pos, "x_mm": x_mm, "y_mm": y_mm, "raw": data.hex()}
+            return {"focus_pos": focus_pos, "x_mm": x_mm, "y_mm": y_mm, "raw": data.hex()}
+        except BaseException as exc:
+            needs_rec = isinstance(exc, TransportError) or isinstance(exc.__cause__, TransportError)
+            self._cleanup_after_abort(needs_transport_recover=needs_rec)
+            if self._is_cancel_exception(exc, cancel_event) and not isinstance(exc, InterruptedError):
+                raise InterruptedError("사용자 요청으로 오토포커스(AF)가 중단되었습니다.") from exc
+            raise
 
     def move_to_frame_position(
         self,
@@ -1331,7 +1572,8 @@ class CoolscanScanner:
             "h": h_mud,
             "bpp": bpp,
             "kind": scan_kind,
-            "exp": exposure
+            "exp": exposure,
+            "sense": sense.summary_ko(),
         })
 
         return sense
@@ -1380,48 +1622,67 @@ class CoolscanScanner:
         cancel_event: Optional[threading.Event] = None,
     ) -> dict[int, int]:
         """Run AE_WB (scan_kind=0x40) on RGB windows and read calculated exposures."""
-        t_ae = time.perf_counter()
-        for wid in (1, 2, 3):
-            s_w = self.set_window(
-                wid=wid,
-                x_res=real_dpi,
-                y_res=real_dpi,
-                x_off_mud=x_off_mud,
-                y_off_mud=y_off_mud,
-                w_mud=w_mud,
-                h_mud=h_mud,
-                bpp=self.profile.max_bits,
-                scan_kind=0x40,
-                exposure=50000,
-            )
-            if not s_w.is_ok:
-                raise self.ScannerSenseError(s_w, f"AE SET WINDOW(wid={wid}) 실패: {s_w.summary_ko()}")
+        try:
+            t_ae = time.perf_counter()
 
-        t_scan = time.perf_counter()
-        s_scan = self._issue_scan([1, 2, 3])
-        scan_s = time.perf_counter() - t_scan
-        if not s_scan.is_ok and not s_scan.is_busy_warming_up:
-            raise self.ScannerSenseError(s_scan, f"자동 노출(AE) 스캔 실패: {s_scan.summary_ko()}")
+            def _set_ae_windows() -> None:
+                for wid in (1, 2, 3):
+                    s_w = self._retry_on_sequence_error(
+                        lambda w_id=wid: self.set_window(
+                            wid=w_id,
+                            x_res=real_dpi,
+                            y_res=real_dpi,
+                            x_off_mud=x_off_mud,
+                            y_off_mud=y_off_mud,
+                            w_mud=w_mud,
+                            h_mud=h_mud,
+                            bpp=self.profile.max_bits,
+                            scan_kind=0x40,
+                            exposure=50000,
+                        ),
+                        cancel_event=cancel_event,
+                    )
+                    if not s_w.is_ok:
+                        raise self.ScannerSenseError(s_w, f"AE SET WINDOW(wid={wid}) 실패: {s_w.summary_ko()}")
 
-        t_wait = time.perf_counter()
-        self.wait_ready(timeout_s=60.0, poll_interval_s=0.05, cancel_event=cancel_event)
-        wait_s = time.perf_counter() - t_wait
+            _set_ae_windows()
 
-        exposures: dict[int, int] = {}
-        for wid in (1, 2, 3):
-            gw = self.get_window(wid)
-            exp = struct.unpack(">I", gw[54:58])[0] if len(gw) >= 58 else 60000
-            exposures[wid] = exp if exp > 0 else 60000
-        self._cached_exposures = exposures
-        self._log_debug("measure_auto_exposure", {
-            "model": self.profile.model_key,
-            "dpi": real_dpi,
-            "scan_s": f"{scan_s:.2f}",
-            "wait_s": f"{wait_s:.2f}",
-            "total_s": f"{time.perf_counter() - t_ae:.2f}",
-            "exposures": exposures,
-        })
-        return exposures
+            t_scan = time.perf_counter()
+            s_scan = self._issue_scan([1, 2, 3])
+            if self._is_command_sequence_error(s_scan):
+                self._cleanup_after_abort(needs_transport_recover=False)
+                self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
+                _set_ae_windows()
+                s_scan = self._issue_scan([1, 2, 3])
+            scan_s = time.perf_counter() - t_scan
+            if not s_scan.is_ok and not s_scan.is_busy_warming_up:
+                raise self.ScannerSenseError(s_scan, f"자동 노출(AE) 스캔 실패: {s_scan.summary_ko()}")
+
+            t_wait = time.perf_counter()
+            self.wait_ready(timeout_s=60.0, poll_interval_s=0.05, cancel_event=cancel_event)
+            wait_s = time.perf_counter() - t_wait
+
+            exposures: dict[int, int] = {}
+            for wid in (1, 2, 3):
+                gw = self.get_window(wid)
+                exp = struct.unpack(">I", gw[54:58])[0] if len(gw) >= 58 else 60000
+                exposures[wid] = exp if exp > 0 else 60000
+            self._cached_exposures = exposures
+            self._log_debug("measure_auto_exposure", {
+                "model": self.profile.model_key,
+                "dpi": real_dpi,
+                "scan_s": f"{scan_s:.2f}",
+                "wait_s": f"{wait_s:.2f}",
+                "total_s": f"{time.perf_counter() - t_ae:.2f}",
+                "exposures": exposures,
+            })
+            return exposures
+        except BaseException as exc:
+            needs_rec = isinstance(exc, TransportError) or isinstance(exc.__cause__, TransportError)
+            self._cleanup_after_abort(needs_transport_recover=needs_rec)
+            if self._is_cancel_exception(exc, cancel_event) and not isinstance(exc, InterruptedError):
+                raise InterruptedError("사용자 요청으로 자동 노출(AE) 측정이 중단되었습니다.") from exc
+            raise
 
     @staticmethod
     def _is_end_of_film_sense(sense: SenseInfo) -> bool:
@@ -1532,9 +1793,16 @@ class CoolscanScanner:
             ])
 
             while True:
-                raw, sr = self.transport.execute_cdb(
-                    cdb_rd, direction=ScannerTransport.DIR_IN, alloc_len=xfer_in
-                )
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
+                try:
+                    raw, sr = self.transport.execute_cdb(
+                        cdb_rd, direction=ScannerTransport.DIR_IN, alloc_len=xfer_in
+                    )
+                except TransportError as exc:
+                    if self._is_cancel_exception(exc, cancel_event):
+                        raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.") from exc
+                    raise
                 if sr.is_busy_warming_up:
                     self.wait_ready(timeout_s=60.0, poll_interval_s=0.005, cancel_event=cancel_event)
                     continue
@@ -1628,20 +1896,14 @@ class CoolscanScanner:
         max_slots: int,
         slot_pitch_mud: int,
     ) -> Optional[list[tuple[int, int]]]:
-        """Build shifted monotonic SA-21 boundaries for LS-4000 when a tile/AE window crosses a 6000-MUD slot edge."""
+        """Build shifted monotonic SA-21 boundaries anchoring an active slot origin at hw_y_start_mud."""
         if max_slots <= 1:
             return None
         y0 = max(0, int(hw_y_start_mud))
-        y1 = y0 + max(2, int(tile_h_mud)) - 1
         slot_idx = min(max_slots - 1, y0 // slot_pitch_mud)
-        slot_start = slot_idx * slot_pitch_mud
-        slot_end = (slot_idx + 1) * slot_pitch_mud - 1
-        if y0 >= slot_start and y1 <= slot_end:
-            return None
-
         max_end = max_slots * slot_pitch_mud - 1
         base = max(0, y0 - slot_idx * slot_pitch_mud)
-        if base <= 2500 and slot_idx < max_slots - 1:
+        if base <= 2500 or slot_idx >= max_slots - 1:
             return [
                 (base + i * slot_pitch_mud, min(max_end, base + (i + 1) * slot_pitch_mud - 1))
                 for i in range(max_slots)
@@ -1672,74 +1934,41 @@ class CoolscanScanner:
         tile_h_mud: int,
         cancel_event: Optional[threading.Event] = None,
     ) -> list[int]:
-        """Configure SA-21 slot boundaries (and 0x8F table on LS-50) for a given hardware Y window."""
+        """Configure SA-21 slot boundaries (0x88) and frame table (0x8F) for a given hardware Y window."""
         if self.profile.model_key == "LS-50":
-            ls50_ranges = self._build_ls50_frame_table(
+            custom_ranges: Optional[list[tuple[int, int]]] = self._build_ls50_frame_table(
                 hw_y_start_mud,
                 self.profile.max_slots,
                 self.profile.slot_pitch_mud,
             )
-            s_bd = self._retry_on_ua(
-                lambda: self.set_strip_boundaries(
-                    max_x_mud=self.profile.max_x_mud,
-                    frame_ranges_mud=ls50_ranges,
-                )
+        else:
+            custom_ranges = self._build_ls4000_tile_boundaries(
+                hw_y_start_mud,
+                tile_h_mud,
+                self.profile.max_slots,
+                self.profile.slot_pitch_mud,
             )
-            if not s_bd.is_ok:
-                try:
-                    self.abort()
-                    self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
-                except InterruptedError:
-                    raise
-                except Exception:
-                    pass
-                s_bd = self._retry_on_ua(
-                    lambda: self.set_strip_boundaries(
-                        max_x_mud=self.profile.max_x_mud,
-                        frame_ranges_mud=ls50_ranges,
-                    )
-                )
-            if not s_bd.is_ok:
-                raise self.ScannerSenseError(s_bd, f"SET BOUNDARY 실패: {s_bd.summary_ko()}")
-            starts = [y0 for y0, _ in ls50_ranges]
-            s_8f = self._retry_on_ua(lambda: self.set_frame_table_8f(starts))
-            if not s_8f.is_ok:
-                try:
-                    self.abort()
-                    self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
-                except InterruptedError:
-                    raise
-                except Exception:
-                    pass
-                s_8f = self._retry_on_ua(lambda: self.set_frame_table_8f(starts))
-            if not s_8f.is_ok:
-                raise self.ScannerSenseError(s_8f, f"SET FRAME TABLE(0x8F) 실패: {s_8f.summary_ko()}")
-            return starts
 
-        custom_ranges = self._build_ls4000_tile_boundaries(
-            hw_y_start_mud,
-            tile_h_mud,
-            self.profile.max_slots,
-            self.profile.slot_pitch_mud,
-        )
-        if custom_ranges is None:
-            s_bd = self._retry_on_ua(
-                lambda: self.set_strip_boundaries(
+        def _send_bd() -> SenseInfo:
+            if custom_ranges is None:
+                return self.set_strip_boundaries(
                     n_frames=self.profile.max_slots,
                     frame_step_mud=self.profile.slot_pitch_mud,
                     max_x_mud=self.profile.max_x_mud,
                     base_offset_mud=0,
                 )
+            return self.set_strip_boundaries(
+                max_x_mud=self.profile.max_x_mud,
+                frame_ranges_mud=custom_ranges,
             )
-            starts = [i * self.profile.slot_pitch_mud for i in range(self.profile.max_slots)]
-        else:
-            s_bd = self._retry_on_ua(
-                lambda: self.set_strip_boundaries(
-                    max_x_mud=self.profile.max_x_mud,
-                    frame_ranges_mud=custom_ranges,
-                )
-            )
-            starts = [y0 for y0, _ in custom_ranges]
+
+        starts = (
+            [i * self.profile.slot_pitch_mud for i in range(self.profile.max_slots)]
+            if custom_ranges is None
+            else [y0 for y0, _ in custom_ranges]
+        )
+
+        s_bd = self._retry_on_ua(_send_bd)
         if not s_bd.is_ok:
             try:
                 self.abort()
@@ -1748,24 +1977,37 @@ class CoolscanScanner:
                 raise
             except Exception:
                 pass
-            if custom_ranges is None:
-                s_bd = self._retry_on_ua(
-                    lambda: self.set_strip_boundaries(
-                        n_frames=self.profile.max_slots,
-                        frame_step_mud=self.profile.slot_pitch_mud,
-                        max_x_mud=self.profile.max_x_mud,
-                        base_offset_mud=0,
-                    )
-                )
-            else:
-                s_bd = self._retry_on_ua(
-                    lambda: self.set_strip_boundaries(
-                        max_x_mud=self.profile.max_x_mud,
-                        frame_ranges_mud=custom_ranges,
-                    )
-                )
+            s_bd = self._retry_on_ua(_send_bd)
         if not s_bd.is_ok:
+            self._log_debug("apply_tile_boundaries", {
+                "model": self.profile.model_key,
+                "hw_y_start_mud": hw_y_start_mud,
+                "tile_h_mud": tile_h_mud,
+                "starts": starts,
+                "s_bd": s_bd.summary_ko(),
+            })
             raise self.ScannerSenseError(s_bd, f"SET BOUNDARY 실패: {s_bd.summary_ko()}")
+
+        s_8f = self._retry_on_ua(lambda: self.set_frame_table_8f(starts))
+        if not s_8f.is_ok:
+            try:
+                self.abort()
+                self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
+            except InterruptedError:
+                raise
+            except Exception:
+                pass
+            s_8f = self._retry_on_ua(lambda: self.set_frame_table_8f(starts))
+        self._log_debug("apply_tile_boundaries", {
+            "model": self.profile.model_key,
+            "hw_y_start_mud": hw_y_start_mud,
+            "tile_h_mud": tile_h_mud,
+            "starts": starts,
+            "s_bd": s_bd.summary_ko(),
+            "s_8f": s_8f.summary_ko(),
+        })
+        if not s_8f.is_ok:
+            raise self.ScannerSenseError(s_8f, f"SET FRAME TABLE(0x8F) 실패: {s_8f.summary_ko()}")
         return starts
 
     @staticmethod
@@ -1898,96 +2140,77 @@ class CoolscanScanner:
             h_mud = (max_h_mud // pitch) * pitch
         lh = h_mud // pitch
 
-        # 1. 사용자 지정 좌표에 모델별 Y 보정 적용 (LS-50: 1.0195x + offset, LS-4000: offset)
+        # 1. 사용자 지정 좌표에 모델별 Y 보정 적용 (선단 보강 병합 시 lead_mm 차감 후 오프셋 반영)
         eff_offset_mm = float(y_offset_mm) if y_offset_mm is not None else self.get_y_offset_mm()
+        lead_mm = 0.0 if y_offset_mm is not None else float(self._overview_lead_mm)
         if self.profile.model_key == "LS-50":
-            calibrated_y_mm = max(0.0, y_mm * self.LS50_Y_SCALE + eff_offset_mm)
+            calibrated_y_mm = max(0.0, (y_mm - lead_mm) * self.LS50_Y_SCALE + eff_offset_mm)
         else:
-            calibrated_y_mm = max(0.0, y_mm + eff_offset_mm)
+            calibrated_y_mm = max(0.0, (y_mm - lead_mm) + eff_offset_mm)
         target_y_mud = int(round(calibrated_y_mm * mud / 25.4))
 
-        # 2. LS-50은 슬롯 경계 강제 보정 없이 요청 길이(h_mud) 유지; 7 MUD 단위로 정렬해 0x8F 공식과 일치
+        # 2. LS-50/LS-4000 모두 요청 길이를 유지하며 7 MUD 단위로 정렬해 0x8F 이송 원점 공식과 일치
         if self.profile.model_key == "LS-50":
             max_span_mud = self.profile.max_slots * self.profile.slot_pitch_mud + self.LS50_MAX_BASE_MUD
-            hw_y_start_mud = min(max(0, target_y_mud), max(0, max_span_mud - pitch * 2))
-            hw_y_start_mud, _, _ = self._encode_transport_origin(hw_y_start_mud)
-            capped_h_mud = min(h_mud, max_h_mud, max(pitch * 2, max_span_mud - hw_y_start_mud))
-            hw_h_mud = max(pitch * 2, (capped_h_mud // pitch) * pitch)
         else:
-            slot_pitch = self.profile.slot_pitch_mud
-            frame_center_mud = target_y_mud + (h_mud // 2)
-            slot_idx = min(self.profile.max_slots - 1, max(0, frame_center_mud // slot_pitch))
-            slot_start_mud = slot_idx * slot_pitch
-            hw_y_start_mud = max(slot_start_mud, target_y_mud)
-            avail_h_mud = max(pitch * 2, (slot_start_mud + max_h_mud) - hw_y_start_mud)
-            hw_h_mud = min(h_mud, (avail_h_mud // pitch) * pitch)
+            max_span_mud = self.profile.max_slots * self.profile.slot_pitch_mud
+        hw_y_start_mud = min(max(0, target_y_mud), max(0, max_span_mud - pitch * 2))
+        hw_y_start_mud, _, _ = self._encode_transport_origin(hw_y_start_mud)
+        capped_h_mud = min(h_mud, max_h_mud, max(pitch * 2, max_span_mud - hw_y_start_mud))
+        hw_h_mud = max(pitch * 2, (capped_h_mud // pitch) * pitch)
 
         hw_lh = max(2, hw_h_mud // pitch)
 
         if self.profile.model_key == "LS-50":
-            ls50_ranges = self._build_ls50_frame_table(
+            planned_ranges = self._build_ls50_frame_table(
                 hw_y_start_mud,
                 self.profile.max_slots,
                 self.profile.slot_pitch_mud,
             )
-            ls50_starts = [y0 for y0, _ in ls50_ranges]
-            target_vs_hw_str = (
-                f"target_y={target_y_mud}, hw_y={hw_y_start_mud}, hw_lh={hw_lh}, "
-                f"bd_starts={ls50_starts}"
-            )
         else:
-            ls50_ranges = None
-            ls50_starts = []
-            target_vs_hw_str = (
-                f"target_y={target_y_mud}, slot={slot_idx}({slot_start_mud}), "
-                f"hw_y={hw_y_start_mud}, hw_lh={hw_lh}"
+            planned_ranges = self._build_ls4000_tile_boundaries(
+                hw_y_start_mud,
+                hw_h_mud,
+                self.profile.max_slots,
+                self.profile.slot_pitch_mud,
             )
+        bd_starts = (
+            [y0 for y0, _ in planned_ranges]
+            if planned_ranges is not None
+            else [i * self.profile.slot_pitch_mud for i in range(self.profile.max_slots)]
+        )
+        target_vs_hw_str = (
+            f"target_y={target_y_mud}, hw_y={hw_y_start_mud}, hw_lh={hw_lh}, "
+            f"bd_starts={bd_starts}"
+        )
 
         self._log_debug("scan_window", {
             "requested_mm": f"x={x_mm:.2f}, y={y_mm:.2f}, w={w_mm:.2f}, h={h_mm:.2f}, dpi={dpi}, bpp={bit_depth}",
             "y_offset_mm": f"{eff_offset_mm:+.2f}",
+            "overview_lead_mm": f"{lead_mm:.2f}",
             "skip_ae": skip_ae,
             "target_vs_hw_mud": target_vs_hw_str,
         })
 
-        s_res = self._retry_on_ua(self.reserve)
-        if not s_res.is_ok and not s_res.is_unit_attention:
-            raise self.ScannerSenseError(s_res, f"스캐너 점유(RESERVE) 실패: {s_res.summary_ko()}")
-
+        reserved = False
         try:
-            s_ms = self._retry_on_ua(lambda: self.mode_select_mud(self.profile.mud))
-            if not s_ms.is_ok:
-                # 이전 프레임 직후 시퀀스 잔여 상태(0x05/2C/00)가 남아있으면 정리 후 1회 재시도
-                try:
-                    self.abort()
-                    self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
-                except Exception:
-                    pass
-                s_ms = self._retry_on_ua(lambda: self.mode_select_mud(self.profile.mud))
+            s_res = self._retry_on_sequence_error(self.reserve, cancel_event=cancel_event)
+            if not s_res.is_ok and not s_res.is_unit_attention:
+                raise self.ScannerSenseError(s_res, f"스캐너 점유(RESERVE) 실패: {s_res.summary_ko()}")
+            reserved = s_res.is_ok
+
+            s_ms = self._retry_on_sequence_error(
+                lambda: self.mode_select_mud(self.profile.mud),
+                cancel_event=cancel_event,
+            )
             if not s_ms.is_ok:
                 raise self.ScannerSenseError(s_ms, f"MODE SELECT({self.profile.mud}) 실패: {s_ms.summary_ko()}")
 
-            if self.profile.model_key == "LS-50":
-                s_bd = self._retry_on_ua(
-                    lambda: self.set_strip_boundaries(
-                        max_x_mud=self.profile.max_x_mud,
-                        frame_ranges_mud=ls50_ranges,
-                    )
-                )
-            else:
-                s_bd = self._retry_on_ua(
-                    lambda: self.set_strip_boundaries(
-                        n_frames=self.profile.max_slots,
-                        frame_step_mud=self.profile.slot_pitch_mud,
-                        max_x_mud=self.profile.max_x_mud,
-                        base_offset_mud=0,
-                    )
-                )
-            if not s_bd.is_ok:
-                raise self.ScannerSenseError(s_bd, f"SET BOUNDARY 실패: {s_bd.summary_ko()}")
-
-            if self.profile.model_key == "LS-50":
-                self._retry_on_ua(lambda: self.set_frame_table_8f(ls50_starts))
+            self._apply_tile_transport_boundaries(
+                hw_y_start_mud,
+                hw_h_mud,
+                cancel_event=cancel_event,
+            )
 
             focus_pos: Optional[int] = None
             if autofocus_first:
@@ -2057,12 +2280,12 @@ class CoolscanScanner:
                     acc_rgb, acc_ir = pass_rgb, pass_ir
                 else:
                     if acc_rgb is None:
-                        acc_rgb = pass_rgb.astype(np.float64)
+                        acc_rgb = pass_rgb.astype(np.uint32)
                     else:
                         acc_rgb += pass_rgb
                     if pass_ir is not None:
                         if acc_ir is None:
-                            acc_ir = pass_ir.astype(np.float64)
+                            acc_ir = pass_ir.astype(np.uint32)
                         else:
                             acc_ir += pass_ir
 
@@ -2070,9 +2293,9 @@ class CoolscanScanner:
                 assert acc_rgb is not None
                 out_dtype = np.uint16 if bit_depth > 8 else np.uint8
                 max_val = 65535 if bit_depth > 8 else 255
-                acc_rgb = np.rint(acc_rgb / effective_samples).clip(0, max_val).astype(out_dtype)
+                acc_rgb = np.clip((acc_rgb + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
                 if acc_ir is not None:
-                    acc_ir = np.rint(acc_ir / effective_samples).clip(0, max_val).astype(out_dtype)
+                    acc_ir = np.clip((acc_ir + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
 
             assert acc_rgb is not None
             full_rgb = acc_rgb
@@ -2115,20 +2338,17 @@ class CoolscanScanner:
 
         except BaseException as exc:
             self._log_debug("scan_window_error", {"error": repr(exc)})
-            try:
-                self.abort()
-            except Exception:
-                pass
-            try:
-                self.wait_ready(timeout_s=5.0, poll_interval_s=0.1)
-            except Exception:
-                pass
+            needs_rec = isinstance(exc, TransportError) or isinstance(exc.__cause__, TransportError)
+            self._cleanup_after_abort(needs_transport_recover=needs_rec)
+            if self._is_cancel_exception(exc, cancel_event) and not isinstance(exc, InterruptedError):
+                raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.") from exc
             raise
         finally:
-            try:
-                self.release()
-            except Exception:
-                pass
+            if reserved:
+                try:
+                    self.release()
+                except Exception:
+                    pass
 
     def _scan_panorama_tiled(
         self,
@@ -2170,6 +2390,7 @@ class CoolscanScanner:
         )
 
         eff_offset_mm = float(y_offset_mm) if y_offset_mm is not None else self.get_y_offset_mm()
+        lead_mm = 0.0 if y_offset_mm is not None else float(self._overview_lead_mm)
         y_scale = self.y_scale()
         if self.profile.model_key == "LS-50":
             max_span_mud = self.profile.max_slots * self.profile.slot_pitch_mud + self.LS50_MAX_BASE_MUD
@@ -2179,18 +2400,19 @@ class CoolscanScanner:
         hw_tiles: list[dict] = []
         for plan in tile_plans:
             if self.profile.model_key == "LS-50":
-                cal_y_mm = max(0.0, plan.req_y_mm * y_scale + eff_offset_mm)
+                cal_y_mm = max(0.0, (plan.req_y_mm - lead_mm) * y_scale + eff_offset_mm)
                 raw_y_mud = min(
                     max(0, int(round(cal_y_mm * mud / 25.4))),
                     max(0, max_span_mud - pitch * 2),
                 )
                 hw_y_mud = (raw_y_mud // 7) * 7
             else:
-                cal_y_mm = max(0.0, plan.req_y_mm + eff_offset_mm)
-                hw_y_mud = min(
+                cal_y_mm = max(0.0, (plan.req_y_mm - lead_mm) + eff_offset_mm)
+                raw_y_mud = min(
                     max(0, int(round(cal_y_mm * mud / 25.4))),
                     max(0, max_span_mud - pitch * 2),
                 )
+                hw_y_mud = (raw_y_mud // 7) * 7
 
             req_tile_h_mud = max(pitch * 2, (int(round(plan.req_h_mm * mud / 25.4)) // pitch) * pitch)
             avail_h_mud = max(pitch * 2, ((max_span_mud - hw_y_mud) // pitch) * pitch)
@@ -2230,6 +2452,7 @@ class CoolscanScanner:
             "model": self.profile.model_key,
             "requested_mm": f"x={x_mm:.2f}, y={y_mm:.2f}, w={w_mm:.2f}, h={h_mm:.2f}, dpi={dpi}, bpp={bit_depth}",
             "y_offset_mm": f"{eff_offset_mm:+.2f}",
+            "overview_lead_mm": f"{lead_mm:.2f}",
             "tile_count": len(hw_tiles),
             "tiles": [
                 {
@@ -2243,21 +2466,17 @@ class CoolscanScanner:
             ],
         })
 
-        s_res = self._retry_on_ua(self.reserve)
-        if not s_res.is_ok and not s_res.is_unit_attention:
-            raise self.ScannerSenseError(s_res, f"스캐너 점유(RESERVE) 실패: {s_res.summary_ko()}")
-
+        reserved = False
         try:
-            s_ms = self._retry_on_ua(lambda: self.mode_select_mud(self.profile.mud))
-            if not s_ms.is_ok:
-                try:
-                    self.abort()
-                    self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
-                except InterruptedError:
-                    raise
-                except Exception:
-                    pass
-                s_ms = self._retry_on_ua(lambda: self.mode_select_mud(self.profile.mud))
+            s_res = self._retry_on_sequence_error(self.reserve, cancel_event=cancel_event)
+            if not s_res.is_ok and not s_res.is_unit_attention:
+                raise self.ScannerSenseError(s_res, f"스캐너 점유(RESERVE) 실패: {s_res.summary_ko()}")
+            reserved = s_res.is_ok
+
+            s_ms = self._retry_on_sequence_error(
+                lambda: self.mode_select_mud(self.profile.mud),
+                cancel_event=cancel_event,
+            )
             if not s_ms.is_ok:
                 raise self.ScannerSenseError(s_ms, f"MODE SELECT({self.profile.mud}) 실패: {s_ms.summary_ko()}")
 
@@ -2306,6 +2525,7 @@ class CoolscanScanner:
             total_units = n_tiles * effective_samples
             tiles_rgb: list[np.ndarray] = []
             tiles_ir: Optional[list[Optional[np.ndarray]]] = [] if include_ir else None
+            frozen_tiles: list[dict] = []
 
             for ti, tile in enumerate(hw_tiles):
                 if cancel_event and cancel_event.is_set():
@@ -2378,6 +2598,17 @@ class CoolscanScanner:
                             acc_ir = np.clip((acc_ir + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
 
                     assert acc_rgb is not None
+                    is_frozen, f_start, f_len = detect_frozen_scanlines(acc_rgb)
+                    if is_frozen:
+                        frozen_info = {
+                            "tile": ti,
+                            "hw_y_mud": tile["hw_y_mud"],
+                            "hw_h_mud": tile["hw_h_mud"],
+                            "start_row": f_start,
+                            "run_len": f_len,
+                        }
+                        frozen_tiles.append(frozen_info)
+                        self._log_debug("scan_panorama_tile_frozen", frozen_info)
                     tiles_rgb.append(acc_rgb)
                     if tiles_ir is not None:
                         tiles_ir.append(acc_ir)
@@ -2425,6 +2656,7 @@ class CoolscanScanner:
                 "tile_count": n_tiles,
                 "final_shape": list(full_rgb.shape),
                 "seams": [asdict(s) for s in seam_stats],
+                "frozen_tiles": frozen_tiles,
             })
 
             if full_ir is not None:
@@ -2461,24 +2693,21 @@ class CoolscanScanner:
                 focus_pos=focus_pos,
                 multisampling=effective_samples,
                 tile_count=n_tiles,
-                stitch_info={"seams": [asdict(s) for s in seam_stats]},
+                stitch_info={"seams": [asdict(s) for s in seam_stats], "frozen_tiles": frozen_tiles},
             )
         except BaseException as exc:
             self._log_debug("scan_panorama_error", {"error": repr(exc)})
-            try:
-                self.abort()
-            except Exception:
-                pass
-            try:
-                self.wait_ready(timeout_s=5.0, poll_interval_s=0.1)
-            except Exception:
-                pass
+            needs_rec = isinstance(exc, TransportError) or isinstance(exc.__cause__, TransportError)
+            self._cleanup_after_abort(needs_transport_recover=needs_rec)
+            if self._is_cancel_exception(exc, cancel_event) and not isinstance(exc, InterruptedError):
+                raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.") from exc
             raise
         finally:
-            try:
-                self.release()
-            except Exception:
-                pass
+            if reserved:
+                try:
+                    self.release()
+                except Exception:
+                    pass
 
     def calibrate_strip_y_offset(
         self,
@@ -2497,8 +2726,9 @@ class CoolscanScanner:
 
         self._prepare_and_wait_ready(cancel_event=cancel_event)
 
+        lead_mm = float(getattr(overview_result, "lead_prepended_mm", 0.0) or 0.0)
         candidates: list[tuple[int, float, float]] = [(1, 8.0, 26.0)]
-        if float(overview_result.h_mm) >= 76.0:
+        if float(overview_result.h_mm) - lead_mm >= 76.0:
             candidates.append((2, 46.0, 26.0))
 
         # Check F1 central 70% contrast in overview; try F2 first if F1 looks blank
@@ -2513,8 +2743,8 @@ class CoolscanScanner:
                 r1 = max(r0 + 1, min(h_ov, int(round((y0_mm + h_mm) / mm_per_px))))
                 return float(np.std(ov_gray[r0:r1, x0:x1]))
 
-            std1 = _slice_std(8.0, 26.0)
-            std2 = _slice_std(46.0, 26.0)
+            std1 = _slice_std(8.0 + lead_mm, 26.0)
+            std2 = _slice_std(46.0 + lead_mm, 26.0)
             if std1 < 0.008 and std2 > std1:
                 candidates = [candidates[1], candidates[0]]
 
@@ -2576,6 +2806,7 @@ class CoolscanScanner:
                 probe_hw_y_mm=float(probe_res.y_mm),
                 probe_req_y_mm=probe_y_req,
                 y_scale=self.y_scale(),
+                overview_lead_mm=lead_mm,
             )
             best_conf = max(best_conf, conf)
             self._log_debug("calibrate_strip_y_offset", {
@@ -2592,6 +2823,96 @@ class CoolscanScanner:
 
         return None, best_conf, last_frame_idx
 
+    def _prepend_overview_leading_edge(
+        self,
+        ov_result: "ScanResult",
+        cancel_event: Optional[threading.Event] = None,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+    ) -> "ScanResult":
+        """Probe hw_y=0..22mm with scan_kind=0x01 and prepend missing film leading edge onto 97-DPI overview."""
+        if (
+            ov_result is None
+            or ov_result.rgb is None
+            or ov_result.rgb.size == 0
+            or float(ov_result.h_mm) < 20.0
+        ):
+            return ov_result
+
+        h_ov, w_ov = ov_result.rgb.shape[:2]
+        mm_per_px = float(ov_result.h_mm) / max(1, h_ov)
+        tpl_h = min(h_ov // 2, max(16, int(round(12.0 / mm_per_px))))
+        x0 = max(1, int(w_ov * 0.15))
+        x1 = min(w_ov - 1, int(w_ov * 0.85))
+        if x1 <= x0 or float(np.std(_rgb_to_luma_01(ov_result.rgb)[:tpl_h, x0:x1])) < 0.008:
+            return ov_result
+
+        self._overview_lead_mm = 0.0
+        try:
+            def _probe_cb(frac: float, msg: str) -> None:
+                if progress_cb:
+                    progress_cb(0.86 + 0.12 * frac, f"선단 누락 영역 스캔 중... ({msg})")
+
+            try:
+                probe_res = self.scan_window(
+                    x_mm=0.0,
+                    y_mm=0.0,
+                    w_mm=self.max_x_mm,
+                    h_mm=22.0,
+                    dpi=200,
+                    bit_depth=14,
+                    include_ir=False,
+                    autofocus_first=False,
+                    multisampling=1,
+                    cancel_event=cancel_event,
+                    progress_cb=_probe_cb,
+                    skip_ae=True,
+                    y_offset_mm=0.0,
+                )
+            except self.ScannerSenseError:
+                probe_res = self.scan_window(
+                    x_mm=0.0,
+                    y_mm=0.0,
+                    w_mm=self.max_x_mm,
+                    h_mm=22.0,
+                    dpi=400,
+                    bit_depth=14,
+                    include_ir=False,
+                    autofocus_first=False,
+                    multisampling=1,
+                    cancel_event=cancel_event,
+                    progress_cb=_probe_cb,
+                    skip_ae=True,
+                    y_offset_mm=0.0,
+                )
+
+            merged_rgb, prepended_mm, measured_offset_mm, conf = prepend_leading_edge_to_overview(
+                overview_rgb=ov_result.rgb,
+                overview_h_mm=float(ov_result.h_mm),
+                probe_rgb=probe_res.rgb,
+                probe_h_mm=float(probe_res.h_mm),
+                y_scale=self.y_scale(),
+            )
+            self._log_debug("overview_prepend_lead", {
+                "model": self.profile.model_key,
+                "probe_dpi": probe_res.dpi,
+                "prepended_mm": f"{prepended_mm:.3f}",
+                "measured_offset_mm": f"{measured_offset_mm:+.2f}" if measured_offset_mm is not None else "None",
+                "confidence": f"{conf:.4f}",
+                "merged": merged_rgb is not None,
+            })
+            ov_result.y_offset_confidence = float(conf)
+            if merged_rgb is not None and prepended_mm > 0.0:
+                self._overview_lead_mm = float(prepended_mm)
+                ov_result.rgb = merged_rgb
+                ov_result.height_px = int(merged_rgb.shape[0])
+                ov_result.h_mm = float(ov_result.h_mm) + float(prepended_mm)
+                ov_result.lead_prepended_mm = float(prepended_mm)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            self._log_debug("overview_prepend_lead_fallback", {"error": repr(exc)})
+        return ov_result
+
     def scan_strip_overview(
         self,
         dpi: int = 100,
@@ -2599,9 +2920,11 @@ class CoolscanScanner:
         height_mm: Optional[float] = None,
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
+        prepend_lead: bool = True,
     ) -> ScanResult:
         """Scan 6-slot 35mm strip panorama at fast 100 DPI with shared single-pass AE."""
         t0 = time.perf_counter()
+        self._overview_lead_mm = 0.0
         self._prepare_and_wait_ready(cancel_event=cancel_event)
 
         eff_height_mm = float(height_mm) if height_mm is not None else self.max_x_mm
@@ -2611,12 +2934,18 @@ class CoolscanScanner:
             x_mm=0.0, y_mm=0.0, w_mm=eff_height_mm, h_mm=clamped_len_mm, dpi=dpi
         )
 
-        s_res = self._retry_on_ua(self.reserve)
-        if not s_res.is_ok and not s_res.is_unit_attention:
-            raise self.ScannerSenseError(s_res, f"스캐너 점유(RESERVE) 실패: {s_res.summary_ko()}")
-
+        cont_result: Optional[ScanResult] = None
+        reserved = False
         try:
-            s_ms = self._retry_on_ua(lambda: self.mode_select_mud(self.profile.mud))
+            s_res = self._retry_on_sequence_error(self.reserve, cancel_event=cancel_event)
+            if not s_res.is_ok and not s_res.is_unit_attention:
+                raise self.ScannerSenseError(s_res, f"스캐너 점유(RESERVE) 실패: {s_res.summary_ko()}")
+            reserved = s_res.is_ok
+
+            s_ms = self._retry_on_sequence_error(
+                lambda: self.mode_select_mud(self.profile.mud),
+                cancel_event=cancel_event,
+            )
             if not s_ms.is_ok:
                 raise self.ScannerSenseError(s_ms, f"MODE SELECT({self.profile.mud}) 실패: {s_ms.summary_ko()}")
             try:
@@ -2633,27 +2962,6 @@ class CoolscanScanner:
             b4_active = False
             try:
                 is_ved = self.profile.model_key == "LS-50"
-                if is_ved:
-                    # LS-50 requires strip boundaries loaded before 0xE0/0xB4 continuous transport
-                    s_pre_bd = self._retry_on_ua(
-                        lambda: self.set_strip_boundaries(
-                            n_frames=self.profile.max_slots,
-                            frame_step_mud=self.profile.slot_pitch_mud,
-                            max_x_mud=self.profile.max_x_mud,
-                        )
-                    )
-                    if not s_pre_bd.is_ok:
-                        raise self.ScannerSenseError(s_pre_bd, f"PRE-BOUNDARY 실패: {s_pre_bd.summary_ko()}")
-
-                s_b4 = self._retry_on_ua(
-                    lambda: self.vendor_write_e0(0xB4, bytes.fromhex("0000000e1000000001"))
-                )
-                if s_b4.is_ok:
-                    b4_active = True
-                    s_c1 = self.vendor_trigger_c1()
-                    if s_c1.is_ok or s_c1.is_busy_warming_up:
-                        self.wait_ready(timeout_s=30.0, poll_interval_s=0.05, cancel_event=cancel_event)
-
                 cont_dpi = _VED_OVERVIEW_DPI
                 cont_pitch = max(1, self.profile.mud // cont_dpi)
                 if is_ved:
@@ -2668,33 +2976,127 @@ class CoolscanScanner:
                     cont_w_mud = self.profile.max_x_mud
                     cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
                     cont_line_bytes = cont_lw * 3 * 2
-                    chunk_bytes = cont_lw * 200 * 3 * 2
+                    chunk_bytes = cont_lw * 64 * 3 * 2
                     line_pitch_mud = cont_pitch + 1
 
                 cont_lh = max(2, cont_h_mud // cont_pitch)
                 cont_bpp = self.profile.max_bits
 
-                cont_ok = True
-                for wid in (1, 2, 3):
-                    if not self.set_window(
-                        wid=wid,
-                        x_res=cont_dpi,
-                        y_res=cont_dpi,
-                        x_off_mud=0,
-                        y_off_mud=0,
-                        w_mud=cont_w_mud,
-                        h_mud=cont_h_mud,
-                        bpp=cont_bpp,
-                        scan_kind=0x02,
-                        exposure=exposures.get(wid, 100000),
-                    ).is_ok:
-                        cont_ok = False
+                cont_ok = False
+                for cont_attempt in range(2):
+                    # Both LS-50 and LS-4000 require standard 6-slot boundaries loaded before 0xE0/0xB4
+                    s_pre_bd = self._retry_on_ua(
+                        lambda: self.set_strip_boundaries(
+                            n_frames=self.profile.max_slots,
+                            frame_step_mud=self.profile.slot_pitch_mud,
+                            max_x_mud=self.profile.max_x_mud,
+                        )
+                    )
+                    if not s_pre_bd.is_ok:
+                        if cont_attempt == 0:
+                            self._log_debug("scan_strip_overview_cont_abort", {
+                                "stage": "set_strip_boundaries",
+                                "attempt": cont_attempt,
+                                "sense": s_pre_bd.summary_ko(),
+                            })
+                            try:
+                                self.abort()
+                                self.wait_ready(timeout_s=10.0, poll_interval_s=0.05, cancel_event=cancel_event)
+                                self._retry_on_ua(lambda: self.mode_select_mud(self.profile.mud))
+                                self._retry_on_ua(
+                                    lambda: self.set_frame_table_8f(
+                                        [i * self.profile.slot_pitch_mud for i in range(self.profile.max_slots)]
+                                    )
+                                )
+                            except InterruptedError:
+                                raise
+                            except Exception:
+                                pass
+                            continue
+                        raise self.ScannerSenseError(s_pre_bd, f"PRE-BOUNDARY 실패: {s_pre_bd.summary_ko()}")
+
+                    s_b4 = self._retry_on_ua(
+                        lambda: self.vendor_write_e0(0xB4, bytes.fromhex("0000000e1000000001"))
+                    )
+                    s_c1_str = "skipped"
+                    if s_b4.is_ok:
+                        b4_active = True
+                        s_c1 = self.vendor_trigger_c1()
+                        s_c1_str = s_c1.summary_ko()
+                        if s_c1.is_ok or s_c1.is_busy_warming_up:
+                            self.wait_ready(timeout_s=30.0, poll_interval_s=0.05, cancel_event=cancel_event)
+                    self._log_debug("scan_strip_overview_b4", {
+                        "model": self.profile.model_key,
+                        "attempt": cont_attempt,
+                        "s_b4": s_b4.summary_ko(),
+                        "s_c1": s_c1_str,
+                    })
+
+                    cont_ok = s_b4.is_ok
+                    if cont_ok:
+                        for wid in (1, 2, 3):
+                            s_sw = self._retry_on_ua(
+                                lambda w_id=wid: self.set_window(
+                                    wid=w_id,
+                                    x_res=cont_dpi,
+                                    y_res=cont_dpi,
+                                    x_off_mud=0,
+                                    y_off_mud=0,
+                                    w_mud=cont_w_mud,
+                                    h_mud=cont_h_mud,
+                                    bpp=cont_bpp,
+                                    scan_kind=0x02,
+                                    exposure=exposures.get(w_id, 100000),
+                                )
+                            )
+                            if not s_sw.is_ok:
+                                self._log_debug("scan_strip_overview_cont_abort", {
+                                    "stage": "set_window",
+                                    "attempt": cont_attempt,
+                                    "wid": wid,
+                                    "sense": s_sw.summary_ko(),
+                                })
+                                cont_ok = False
+                                break
+                    if cont_ok:
+                        for wid in (1, 2, 3):
+                            s_lut = self.send_linear_lut(wid, bit_depth=cont_bpp)
+                            if not s_lut.is_ok:
+                                self._log_debug("scan_strip_overview_cont_abort", {
+                                    "stage": "send_linear_lut",
+                                    "attempt": cont_attempt,
+                                    "wid": wid,
+                                    "sense": s_lut.summary_ko(),
+                                })
+                                cont_ok = False
+                                break
+
+                    if cont_ok:
                         break
-                if cont_ok:
-                    for wid in (1, 2, 3):
-                        if not self.send_linear_lut(wid, bit_depth=cont_bpp).is_ok:
-                            cont_ok = False
-                            break
+                    if cont_attempt == 0:
+                        if b4_active:
+                            try:
+                                self.vendor_write_e0(0xB4, bytes(9))
+                                self.vendor_trigger_c1()
+                                self.wait_ready(timeout_s=15.0, poll_interval_s=0.05, cancel_event=cancel_event)
+                            except InterruptedError:
+                                raise
+                            except Exception:
+                                pass
+                            b4_active = False
+                        try:
+                            self.abort()
+                            self.wait_ready(timeout_s=10.0, poll_interval_s=0.05, cancel_event=cancel_event)
+                            self._retry_on_ua(lambda: self.mode_select_mud(self.profile.mud))
+                            self._retry_on_ua(
+                                lambda: self.set_frame_table_8f(
+                                    [i * self.profile.slot_pitch_mud for i in range(self.profile.max_slots)]
+                                )
+                            )
+                        except InterruptedError:
+                            raise
+                        except Exception:
+                            pass
 
                 d87_24 = b""
                 if cont_ok:
@@ -2740,7 +3142,8 @@ class CoolscanScanner:
                         if not s_r.is_ok or len(d) == 0:
                             break
                         if progress_cb:
-                            progress_cb(0.15 + 0.80 * (len(buf) / max(1, total_bytes)), "연속 스트립 수신 중...")
+                            scale_span = 0.70 if prepend_lead else 0.80
+                            progress_cb(0.15 + scale_span * (len(buf) / max(1, total_bytes)), "연속 스트립 수신 중...")
 
                     gw1_info = ""
                     if len(gw1) >= 30:
@@ -2780,10 +3183,8 @@ class CoolscanScanner:
                         if len(non_empty) > 0:
                             keep_lines = max(min(n_lines, 200), min(n_lines, int(non_empty[-1]) + 12))
                             full_rgb = full_rgb[:keep_lines]
-                        if progress_cb:
-                            progress_cb(1.0, "통스트립 프리뷰 완료")
                         cont_done = True
-                        return ScanResult(
+                        cont_result = ScanResult(
                             rgb=full_rgb,
                             ir=None,
                             dpi=cont_dpi,
@@ -2798,108 +3199,123 @@ class CoolscanScanner:
                         )
             except InterruptedError:
                 raise
+            except TransportError as exc:
+                if self._is_cancel_exception(exc, cancel_event):
+                    raise InterruptedError("사용자 요청으로 통스트립 프리뷰가 중단되었습니다.") from exc
+                self._log_debug("scan_strip_overview_cont_fallback", {"reason": repr(exc)})
             except Exception as exc:
                 self._log_debug("scan_strip_overview_cont_fallback", {"reason": repr(exc)})
             finally:
+                needs_rec = bool(getattr(self._transport, "needs_recovery", False))
+                if not cont_done or needs_rec:
+                    try:
+                        self._cleanup_after_abort(needs_transport_recover=needs_rec)
+                    except Exception:
+                        pass
                 if b4_active:
                     try:
                         self.vendor_write_e0(0xB4, bytes(9))
                         self.vendor_trigger_c1()
-                    except Exception:
-                        pass
-                if not cont_done:
-                    try:
-                        self.abort()
-                        self.wait_ready(timeout_s=5.0, poll_interval_s=0.1)
+                        self.wait_ready(timeout_s=15.0, poll_interval_s=0.05)
                     except Exception:
                         pass
 
-            # Fallback: slot-by-slot overview scan when continuous 97-DPI scan is unsupported
-            s_bd = self._retry_on_ua(
-                lambda: self.set_strip_boundaries(
-                    n_frames=self.profile.max_slots,
-                    frame_step_mud=self.profile.slot_pitch_mud,
-                    max_x_mud=self.profile.max_x_mud,
-                )
-            )
-            if not s_bd.is_ok:
-                raise self.ScannerSenseError(s_bd, f"SET BOUNDARY 실패: {s_bd.summary_ko()}")
-
-            slot_step_mud = self.profile.slot_pitch_mud
-            slot_max_h = self.profile.slot_max_h_mud
-            n_slots = max(1, min(self.profile.max_slots, int(np.ceil(total_h_mud / slot_step_mud))))
-
-            rgb_parts: list[np.ndarray] = []
-            for ti in range(n_slots):
-                ty_mud = ti * slot_step_mud
-                rem_mud = min(slot_max_h, total_h_mud - ty_mud)
-                if rem_mud <= pitch * 2:
-                    break
-                tlh = max(2, rem_mud // pitch)
-
-                def tile_cb(frac: float, msg: str, idx: int = ti) -> None:
-                    if progress_cb:
-                        overall = 0.05 + 0.95 * ((idx + frac) / n_slots)
-                        progress_cb(overall, f"통스트립 슬롯 {idx + 1}/{n_slots} ({msg})")
-
-                try:
-                    t_rgb, _ = self._scan_single_tile(
-                        x_off_mud=x_off_mud,
-                        y_off_mud=ty_mud,
-                        lw=lw,
-                        lh=tlh,
-                        pitch=pitch,
-                        real_dpi=real_dpi,
-                        bit_depth=8,
-                        include_ir=False,
-                        exposures=exposures,
-                        cancel_event=cancel_event,
-                        progress_cb=tile_cb,
+            if cont_result is None:
+                # Fallback: slot-by-slot overview scan when continuous 97-DPI scan is unsupported
+                s_bd = self._retry_on_ua(
+                    lambda: self.set_strip_boundaries(
+                        n_frames=self.profile.max_slots,
+                        frame_step_mud=self.profile.slot_pitch_mud,
+                        max_x_mud=self.profile.max_x_mud,
                     )
-                    rgb_parts.append(t_rgb)
-                except self.ScannerSenseError as exc:
-                    if ti >= 1 and self._is_end_of_film_sense(exc.sense):
+                )
+                if not s_bd.is_ok:
+                    raise self.ScannerSenseError(s_bd, f"SET BOUNDARY 실패: {s_bd.summary_ko()}")
+
+                slot_step_mud = self.profile.slot_pitch_mud
+                slot_max_h = self.profile.slot_max_h_mud
+                n_slots = max(1, min(self.profile.max_slots, int(np.ceil(total_h_mud / slot_step_mud))))
+
+                rgb_parts: list[np.ndarray] = []
+                for ti in range(n_slots):
+                    ty_mud = ti * slot_step_mud
+                    rem_mud = min(slot_max_h, total_h_mud - ty_mud)
+                    if rem_mud <= pitch * 2:
                         break
-                    raise
+                    tlh = max(2, rem_mud // pitch)
 
-            if not rgb_parts:
-                raise RuntimeError("통스트립 프리뷰 이미지를 수신하지 못했습니다.")
+                    def tile_cb(frac: float, msg: str, idx: int = ti) -> None:
+                        if progress_cb:
+                            overall = 0.05 + 0.95 * ((idx + frac) / n_slots)
+                            progress_cb(overall, f"통스트립 슬롯 {idx + 1}/{n_slots} ({msg})")
 
-            full_rgb = np.concatenate(rgb_parts, axis=0) if len(rgb_parts) > 1 else rgb_parts[0]
-            if progress_cb:
-                progress_cb(1.0, "통스트립 프리뷰 완료")
+                    try:
+                        t_rgb, _ = self._scan_single_tile(
+                            x_off_mud=x_off_mud,
+                            y_off_mud=ty_mud,
+                            lw=lw,
+                            lh=tlh,
+                            pitch=pitch,
+                            real_dpi=real_dpi,
+                            bit_depth=8,
+                            include_ir=False,
+                            exposures=exposures,
+                            cancel_event=cancel_event,
+                            progress_cb=tile_cb,
+                        )
+                        rgb_parts.append(t_rgb)
+                    except self.ScannerSenseError as exc:
+                        if ti >= 1 and self._is_end_of_film_sense(exc.sense):
+                            break
+                        raise
 
-            actual_w_mm = full_rgb.shape[1] * 25.4 / real_dpi
-            actual_h_mm = full_rgb.shape[0] * 25.4 / real_dpi
-            return ScanResult(
-                rgb=full_rgb,
-                ir=None,
-                dpi=real_dpi,
-                bit_depth=8,
-                width_px=int(full_rgb.shape[1]),
-                height_px=int(full_rgb.shape[0]),
-                x_mm=0.0,
-                y_mm=0.0,
-                w_mm=actual_w_mm,
-                h_mm=actual_h_mm,
-                elapsed_s=time.perf_counter() - t0,
-            )
+                if not rgb_parts:
+                    raise RuntimeError("통스트립 프리뷰 이미지를 수신하지 못했습니다.")
+
+                full_rgb = np.concatenate(rgb_parts, axis=0) if len(rgb_parts) > 1 else rgb_parts[0]
+                if progress_cb:
+                    progress_cb(1.0, "통스트립 프리뷰 완료")
+
+                actual_w_mm = full_rgb.shape[1] * 25.4 / real_dpi
+                actual_h_mm = full_rgb.shape[0] * 25.4 / real_dpi
+                return ScanResult(
+                    rgb=full_rgb,
+                    ir=None,
+                    dpi=real_dpi,
+                    bit_depth=8,
+                    width_px=int(full_rgb.shape[1]),
+                    height_px=int(full_rgb.shape[0]),
+                    x_mm=0.0,
+                    y_mm=0.0,
+                    w_mm=actual_w_mm,
+                    h_mm=actual_h_mm,
+                    elapsed_s=time.perf_counter() - t0,
+                )
         except BaseException as exc:
             self._log_debug("scan_window_error", {"error": repr(exc)})
-            try:
-                self.abort()
-            except Exception:
-                pass
-            try:
-                self.wait_ready(timeout_s=5.0, poll_interval_s=0.1)
-            except Exception:
-                pass
+            needs_rec = isinstance(exc, TransportError) or isinstance(exc.__cause__, TransportError)
+            self._cleanup_after_abort(needs_transport_recover=needs_rec)
+            if self._is_cancel_exception(exc, cancel_event) and not isinstance(exc, InterruptedError):
+                raise InterruptedError("사용자 요청으로 통스트립 프리뷰가 중단되었습니다.") from exc
             raise
         finally:
-            try:
-                self.release()
-            except Exception:
-                pass
+            if reserved:
+                try:
+                    self.release()
+                except Exception:
+                    pass
+
+        assert cont_result is not None
+        if prepend_lead:
+            cont_result = self._prepend_overview_leading_edge(
+                cont_result,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+            )
+            cont_result.elapsed_s = time.perf_counter() - t0
+        if progress_cb:
+            progress_cb(1.0, "통스트립 프리뷰 완료")
+        return cont_result
 
 
 @dataclass
@@ -2921,3 +3337,6 @@ class ScanResult:
     multisampling: int = 1
     tile_count: int = 1
     stitch_info: Optional[dict] = None
+    lead_prepended_mm: float = 0.0
+    measured_y_offset_mm: Optional[float] = None
+    y_offset_confidence: float = 0.0

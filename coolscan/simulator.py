@@ -766,7 +766,9 @@ class SimulatedCoolscanScanner:
         height_mm: float = 25.06,
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
+        prepend_lead: bool = False,
     ) -> ScanResult:
+        del prepend_lead
         t0 = time.perf_counter()
         rgb_u16, _ = self._render_region(
             x_mm=0.0,

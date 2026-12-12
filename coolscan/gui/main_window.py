@@ -283,7 +283,7 @@ class FilmPollWorker(QThread):
         try:
             self.scanner.cancel_pending_io()
         except Exception as exc:
-            self.cancelFailed.emit(f"USB I/O 취소 요청 실패: {exc}")
+            self.cancelFailed.emit(f"스캐너 I/O 취소 요청 실패: {exc}")
 
     def run(self) -> None:
         if not self.usb_lock.acquire(blocking=False):
@@ -332,7 +332,7 @@ class ScanWorker(QThread):
         try:
             self.scanner.cancel_pending_io()
         except Exception as exc:
-            self.cancelFailed.emit(f"USB I/O 취소 요청 실패: {exc}")
+            self.cancelFailed.emit(f"스캐너 I/O 취소 요청 실패: {exc}")
 
     def _emit_prog(self, frac: float, msg: str) -> None:
         self.progressChanged.emit(max(0, min(100, int(round(frac * 100)))), msg)
@@ -366,6 +366,7 @@ class ScanWorker(QThread):
                     self.scan_cfg.get("strip_height_mm", getattr(self.scanner, "max_x_mm", 25.06))
                 )
                 auto_y_cal = bool(self.scan_cfg.get("auto_y_calibrate", False))
+                prepend_lead = bool(self.scan_cfg.get("prepend_lead", False))
                 if not auto_y_cal:
                     res = self.scanner.scan_strip_overview(
                         dpi=dpi,
@@ -373,12 +374,15 @@ class ScanWorker(QThread):
                         height_mm=height_mm,
                         cancel_event=self.cancel_event,
                         progress_cb=self._emit_prog,
+                        prepend_lead=prepend_lead,
                     )
                     self.stripReady.emit(res)
+                    lead_mm = float(getattr(res, "lead_prepended_mm", 0.0) or 0.0)
+                    lead_suffix = f", 선단 +{lead_mm:.1f} mm 복구" if lead_mm > 0.0 else ""
                     self.finishedTask.emit(
                         self.action,
                         True,
-                        f"통스트립 프리뷰 완료 ({res.width_px}x{res.height_px}, {res.elapsed_s:.2f}s)",
+                        f"통스트립 프리뷰 완료 ({res.width_px}x{res.height_px}{lead_suffix}, {res.elapsed_s:.2f}s)",
                         None,
                     )
                 else:
@@ -388,22 +392,25 @@ class ScanWorker(QThread):
                         height_mm=height_mm,
                         cancel_event=self.cancel_event,
                         progress_cb=lambda frac, msg: self._emit_prog(0.65 * frac, msg),
+                        prepend_lead=prepend_lead,
                     )
                     self.stripReady.emit(res)
+                    lead_mm = float(getattr(res, "lead_prepended_mm", 0.0) or 0.0)
                     measured, conf, used_frame = self.scanner.calibrate_strip_y_offset(
                         res,
                         cancel_event=self.cancel_event,
                         progress_cb=lambda frac, msg: self._emit_prog(0.65 + 0.35 * frac, msg),
                     )
                     self.yOffsetCalibrated.emit(measured, float(conf), int(used_frame))
+                    lead_suffix = f" · 선단 +{lead_mm:.1f} mm 복구" if lead_mm > 0.0 else ""
                     if measured is not None:
                         done_msg = (
                             f"통스트립 프리뷰 및 자동 Y보정 완료 "
-                            f"({measured:+.2f} mm, 신뢰도 {conf:.2f}, F{used_frame} · {res.elapsed_s:.2f}s)"
+                            f"({measured:+.2f} mm, 신뢰도 {conf:.2f}, F{used_frame}{lead_suffix} · {res.elapsed_s:.2f}s)"
                         )
                     else:
                         done_msg = (
-                            f"통스트립 프리뷰 완료 (자동 Y보정 신뢰도 낮음 {conf:.2f} — 기존 오프셋 유지)"
+                            f"통스트립 프리뷰 완료 (자동 Y보정 신뢰도 낮음 {conf:.2f} — 기존 오프셋 유지{lead_suffix})"
                         )
                     self._emit_prog(1.0, "통스트립 프리뷰 완료")
                     self.finishedTask.emit(self.action, True, done_msg, None)
@@ -911,6 +918,9 @@ class PreviewWorker(QThread):
 class CoolscanMainWindow(QMainWindow):
     """Scan Studio for coolscan main window with manual strip framing & C-41 develop."""
 
+    _Y_OFFSET_SCHEMA_KEY = "strip/y_offset_schema_version"
+    _Y_OFFSET_SCHEMA_VERSION = 2
+
     def __init__(
         self,
         initial_simulation: bool = False,
@@ -1124,6 +1134,14 @@ class CoolscanMainWindow(QMainWindow):
             "선택 시 프리뷰 직후 저해상도 1패스 프로브로 현재 스트립의 실제 Y 오프셋(mm)을 자동 측정·적용합니다."
         )
         row1a.addWidget(self._chk_auto_y_cal)
+
+        self._chk_prepend_lead = QCheckBox("선단 보강")
+        self._chk_prepend_lead.setChecked(False)
+        self._chk_prepend_lead.setToolTip(
+            "선택 시 97 DPI 통스트립 프리뷰 직후 필름 선단(hw_y=0)을 추가 스캔해 "
+            "누락된 앞쪽 영역(약 1.3~3 mm)을 프리뷰 왼쪽에 자동 병합합니다. (약 15~18초 추가 소요)"
+        )
+        row1a.addWidget(self._chk_prepend_lead)
 
         row1a.addStretch(1)
         for z_txt, z_tip, z_w, z_arg in [
@@ -1657,6 +1675,7 @@ class CoolscanMainWindow(QMainWindow):
             self._btn_scan_strip,
             self._btn_auto_align,
             self._chk_auto_y_cal,
+            self._chk_prepend_lead,
             self._spin_offset,
             self._spin_pitch,
             self._spin_flen,
@@ -2438,8 +2457,13 @@ class CoolscanMainWindow(QMainWindow):
 
     def _on_scan_strip_clicked(self) -> None:
         auto_cal = self._chk_auto_y_cal.isChecked() if hasattr(self, "_chk_auto_y_cal") else False
-        if auto_cal:
+        prepend_lead = self._chk_prepend_lead.isChecked() if hasattr(self, "_chk_prepend_lead") else False
+        if auto_cal and prepend_lead:
+            self._log("통스트립 전체 프리뷰 + 선단 보강 + 자동 Y보정 시작 (100 DPI)...")
+        elif auto_cal:
             self._log("통스트립 전체 프리뷰 + 자동 Y보정 프로브 시작 (100 DPI)...")
+        elif prepend_lead:
+            self._log("통스트립 전체 프리뷰 + 선단 보강 스캔 시작 (100 DPI)...")
         else:
             self._log("통스트립 전체 프리뷰 스캔 시작 (100 DPI)...")
         full_strip_len = float(
@@ -2452,11 +2476,15 @@ class CoolscanMainWindow(QMainWindow):
                 "strip_length_mm": full_strip_len,
                 "strip_height_mm": self._strip_height_mm,
                 "auto_y_calibrate": auto_cal,
+                "prepend_lead": prepend_lead,
             },
         )
 
     def _on_strip_ready(self, res: ScanResult) -> None:
         self._raw_strip_result = res
+        lead_mm = float(getattr(res, "lead_prepended_mm", 0.0) or 0.0)
+        if lead_mm > 0.0:
+            self._log(f"[선단 보강] 프리뷰 앞쪽 +{lead_mm:.1f} mm 자동 병합 완료")
         self._strip_len_mm = max(30.0, float(res.h_mm))
         self._strip_height_mm = round(float(getattr(self._active_scanner(), "max_x_mm", 25.06)), 2)
         max_len_mm = self._active_max_frame_length_mm()
@@ -3320,7 +3348,11 @@ class CoolscanMainWindow(QMainWindow):
 
         if s.contains("strip/auto_y_calibrate"):
             self._chk_auto_y_cal.setChecked(s.value("strip/auto_y_calibrate", False, type=bool))
+        if s.contains("strip/prepend_lead"):
+            self._chk_prepend_lead.setChecked(s.value("strip/prepend_lead", False, type=bool))
         for key in s.allKeys():
+            if key == self._Y_OFFSET_SCHEMA_KEY:
+                continue
             if key.startswith("strip/y_offset_"):
                 model_key = key[len("strip/y_offset_") :]
                 if model_key:
@@ -3328,6 +3360,17 @@ class CoolscanMainWindow(QMainWindow):
                         self._saved_y_offsets[model_key] = float(s.value(key, 0.0, type=float))
                     except Exception:
                         pass
+        try:
+            schema_ver = int(s.value(self._Y_OFFSET_SCHEMA_KEY, 1, type=int))
+        except Exception:
+            schema_ver = 1
+        if schema_ver < self._Y_OFFSET_SCHEMA_VERSION:
+            if "LS-4000" in self._saved_y_offsets:
+                new_ls4000_offset = float(CoolscanScanner.LS4000_Y_OFFSET_MM)
+                self._saved_y_offsets["LS-4000"] = new_ls4000_offset
+                s.setValue("strip/y_offset_LS-4000", new_ls4000_offset)
+            s.setValue(self._Y_OFFSET_SCHEMA_KEY, self._Y_OFFSET_SCHEMA_VERSION)
+            s.sync()
 
         if s.contains("strip/panorama_mode"):
             pano_saved = s.value("strip/panorama_mode", False, type=bool)
@@ -3388,6 +3431,8 @@ class CoolscanMainWindow(QMainWindow):
         s.setValue("strip/pitch", float(self._spin_pitch.value()))
         s.setValue("strip/flen", float(self._spin_flen.value()))
         s.setValue("strip/auto_y_calibrate", self._chk_auto_y_cal.isChecked())
+        s.setValue("strip/prepend_lead", self._chk_prepend_lead.isChecked())
+        s.setValue(self._Y_OFFSET_SCHEMA_KEY, self._Y_OFFSET_SCHEMA_VERSION)
         for model_key, val in self._saved_y_offsets.items():
             s.setValue(f"strip/y_offset_{model_key}", float(val))
         s.setValue("window/geometry", self.saveGeometry())

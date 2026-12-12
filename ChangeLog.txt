@@ -1,5 +1,20 @@
 # Scan Studio for coolscan ChangeLog
 
+## [Unreleased] - 2026-12-12
+### Added / Fixed / Changed
+- **다중 타일 무이음새 파노라마 스캔 (`coolscan/panorama.py`, `coolscan/scanner.py`, `coolscan/gui/main_window.py`, `coolscan/gui/strip_canvas.py`)**:
+  - `XPan (65mm)` 프리셋 및 `파노라마 모드`(최대 `100.0 mm`)를 추가하고, 자동 오버랩 타일 분할 + 2D 상호상관 정합·이음새 블렌딩(`stitch_panorama_tiles`) 및 정지 스캔라인 감지기(`detect_frozen_scanlines`)를 구현했습니다.
+- **LS-4000 단일 좌표계 통일 및 Y 오프셋 설정 마이그레이션 (`coolscan/scanner.py`, `coolscan/gui/main_window.py`)**:
+  - LS-4000 단일/파노라마/자동 Y보정 전체를 `0x88 + 0x8F` 시프트 단일 좌표계로 통일하고 기본값 `LS4000_Y_OFFSET_MM = 3.80`을 반영했습니다.
+  - `QSettings`에 `strip/y_offset_schema_version = 2`를 도입해 구버전 `strip/y_offset_LS-4000` 값을 최초 1회 안전하게 마이그레이션합니다 (`LS-50` 설정값은 보존).
+- **LS-4000 작업 중단(Cancel) 즉시성 확보 및 안전 복구 (`coolscan/transport.py`, `coolscan/scsi_transport.py`, `coolscan/scanner.py`, `coolscan/gui/main_window.py`)**:
+  - `ScsiScanTransport`를 `FILE_FLAG_OVERLAPPED` 비동기 IOCTL + `CancelIoEx` 기반으로 전환하고 `WinError 995 (ERROR_OPERATION_ABORTED)`를 일반 장치 분리와 구분 처리했습니다.
+  - 스캔/제어 전 경로의 취소 직후 `recover() -> abort(0xC0) -> wait_ready()` 및 `0x05/2C/00` 자동 복구를 일원화하고, LS-4000 97 DPI 청크 크기를 64라인으로 합리화하며 GUI 취소 오류 문구를 USB/FireWire 공용 문구로 정비했습니다.
+- **97 DPI 프리뷰 안정화 및 선택형 `선단 보강` 옵션 (`coolscan/scanner.py`, `coolscan/gui/main_window.py`, `coolscan/simulator.py`)**:
+  - LS-4000 97 DPI 연속 프리뷰 재호출 안정화 및 TX-1 등 선단 여백이 짧은 필름 스트립에서 `hw_y=0` 앞쪽 영역을 프리뷰 왼쪽에 자동 병합하는 **`선단 보강`** 체크박스(`strip/prepend_lead`, 기본 OFF)를 추가했습니다.
+- **멀티샘플링 `uint32` 누적 통일 및 양 기종 회귀 테스트 (`coolscan/scanner.py`, `tests/test_panorama.py`, `AGENTS.md`)**:
+  - `scan_window()` 멀티샘플링 누적 버퍼를 `uint32` 정수로 통일해 고해상도 다중 샘플링 시 메모리 사용량을 절감하고, `LS-50`/`LS-4000` 양 기종 호환 개발 지침(`AGENTS.md`)과 모의 하드웨어·GUI 회귀 테스트(`tests/test_panorama.py` 12종)를 정비했습니다.
+
 ## [v1.0.1] - 2026-12-09
 ### Fixed / Added
 - **Windows 10 호환성 및 무음 종료 방지 (`main.py`, `requirements.txt`)**:

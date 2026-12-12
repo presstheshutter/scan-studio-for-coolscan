@@ -17,10 +17,12 @@ class TransportError(RuntimeError):
         *,
         winerror: Optional[int] = None,
         disconnected: bool = False,
+        aborted: bool = False,
     ) -> None:
         super().__init__(message)
         self.winerror = winerror
         self.is_disconnected = disconnected
+        self.is_aborted = bool(aborted) or (winerror == 995)
 
 
 @dataclass

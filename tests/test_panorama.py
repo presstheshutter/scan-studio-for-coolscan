@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
 from coolscan import (
     CoolscanScanner,
     SimulatedCoolscanScanner,
+    detect_frozen_scanlines,
     estimate_panorama_tile_count,
     plan_panorama_tiles_mm,
     prepare_ir_analysis,
@@ -33,14 +34,25 @@ from coolscan import (
     save_image,
     stitch_panorama_tiles,
 )
+from coolscan.panorama import register_and_blend_seam
 from coolscan.gui.main_window import (
     CoolscanMainWindow,
     _export_scan_result,
     _orient_scan_landscape,
 )
 from coolscan.processing import RenderParams, _compute_oriented_ridge_map, remove_dust_ir_density
+from coolscan.scsi_transport import (
+    ERROR_IO_PENDING,
+    ERROR_OPERATION_ABORTED,
+    FILE_FLAG_OVERLAPPED,
+    IOCTL_SCSISCAN_CMD,
+    IOCTL_SCSISCAN_SET_TIMEOUT,
+    SRB_STATUS_SUCCESS,
+    ScsiScanTransport,
+    ScsiTransportError,
+)
 from coolscan.sense_codes import SenseInfo, decode_sense
-from coolscan.transport import DeviceSummary, ScannerTransport
+from coolscan.transport import DeviceSummary, ScannerTransport, TransportError
 
 
 def _ok_sense() -> SenseInfo:
@@ -327,21 +339,19 @@ class TestPanoramaPipeline(unittest.TestCase):
         for h_mud in (3000, 4720, 5600, 5959):
             for y0 in range(0, 36000 - h_mud + 1, 137):
                 ranges = CoolscanScanner._build_ls4000_tile_boundaries(y0, h_mud, 6, 6000)
-                if ranges is None:
-                    slot_idx = y0 // 6000
-                    self.assertLessEqual(y0 + h_mud - 1, (slot_idx + 1) * 6000 - 1)
-                else:
-                    self.assertEqual(len(ranges), 6)
-                    contained = False
-                    for i, (s0, s1) in enumerate(ranges):
-                        self.assertGreaterEqual(s1, s0)
-                        self.assertLessEqual(s1 - s0 + 1, 6000)
-                        self.assertLessEqual(s1, 35999)
-                        if i > 0:
-                            self.assertEqual(s0, ranges[i - 1][1] + 1)
-                        if s0 <= y0 and (y0 + h_mud - 1) <= s1:
-                            contained = True
-                    self.assertTrue(contained, f"LS-4000 boundary failed containment for y0={y0}, h={h_mud}")
+                self.assertIsNotNone(ranges)
+                assert ranges is not None
+                self.assertEqual(len(ranges), 6)
+                anchored = False
+                for i, (s0, s1) in enumerate(ranges):
+                    self.assertGreaterEqual(s1, s0)
+                    self.assertLessEqual(s1 - s0 + 1, 6000)
+                    self.assertLessEqual(s1, 35999)
+                    if i > 0:
+                        self.assertEqual(s0, ranges[i - 1][1] + 1)
+                    if s0 == y0 and (y0 + h_mud - 1) <= s1:
+                        anchored = True
+                self.assertTrue(anchored, f"LS-4000 boundary failed anchored containment for y0={y0}, h={h_mud}")
 
         for h_mud in (3000, 4720, 5959):
             for y0 in range(0, 38500 - h_mud + 1, 211):
@@ -610,9 +620,19 @@ class TestPanoramaPipeline(unittest.TestCase):
                     # LS-50 LS50_Y_SCALE physical overlap accuracy check (dy_px within +/- 2 px at 400 DPI)
                     self.assertLessEqual(abs(s["dy_px"]), 2)
 
-                if "LS-50" in product:
-                    self.assertGreaterEqual(len(transport.frame_table_8f_calls), exp_tiles)
+                self.assertGreaterEqual(len(transport.frame_table_8f_calls), exp_tiles)
                 self.assertGreaterEqual(len(transport.boundary_calls), exp_tiles)
+
+        # LS-4000 single-frame scan_window uses shifted 0x88 + 0x8F anchored at hw_y (consistent with panorama tiles)
+        t_single = _MockCoolscanTransport(product="LS-4000 ED", bcd_device=0x0110)
+        s_single = CoolscanScanner(transport=t_single)
+        res_single = s_single.scan_window(0.0, 8.0, 25.06, 26.0, dpi=400, skip_ae=True)
+        hw_y_single = int(round(res_single.y_mm * 4000 / 25.4))
+        self.assertEqual(hw_y_single % 7, 0)
+        self.assertGreaterEqual(len(t_single.frame_table_8f_calls), 1)
+        expected_8f = [CoolscanScanner._encode_transport_origin(s0)[0] for s0, _ in t_single.boundary_calls[-1]]
+        self.assertEqual(t_single.frame_table_8f_calls[-1], expected_8f)
+        self.assertIn(hw_y_single, t_single.frame_table_8f_calls[-1])
 
         # LS-50 must clamp multisampling=4 to 1
         t_ls50 = _MockCoolscanTransport(product="LS-50 ED", bcd_device=0x0102)
@@ -755,6 +775,8 @@ class TestPanoramaPipeline(unittest.TestCase):
                 # Window minimum size fits 1340x840 (both width and height)
                 self.assertLessEqual(win.minimumSizeHint().width(), 1340)
                 self.assertLessEqual(win.minimumSizeHint().height(), 840)
+                self.assertFalse(win._chk_prepend_lead.isChecked())
+                win._chk_prepend_lead.setChecked(True)
 
                 # Normal mode enforces 37.84mm single-pass guard
                 self.assertFalse(win._chk_panorama_mode.isChecked())
@@ -889,6 +911,7 @@ class TestPanoramaPipeline(unittest.TestCase):
             )
             try:
                 self.assertTrue(win2._chk_panorama_mode.isChecked())
+                self.assertTrue(win2._chk_prepend_lead.isChecked())
                 self.assertAlmostEqual(win2._spin_flen.value(), 65.0, places=2)
                 self.assertAlmostEqual(win2._spin_pitch.value(), 68.0, places=2)
                 self.assertEqual(len(win2._strip_canvas.frames), 3)
@@ -898,6 +921,534 @@ class TestPanoramaPipeline(unittest.TestCase):
                 win2._preview_worker.stop()
                 win2._preview_worker.wait(5000)
                 win2.close()
+
+    def test_detect_frozen_scanlines_and_seam_guard(self) -> None:
+        rng = np.random.default_rng(7)
+        h, w = 240, 200
+        xs = np.linspace(0.0, 4.0 * np.pi, w, dtype=np.float32)[None, :]
+        ys = np.linspace(0.0, 5.5 * np.pi, 140, dtype=np.float32)[:, None]
+        tex = np.clip((0.5 + 0.35 * np.sin(ys) * np.cos(xs)) * 255.0, 0, 255).astype(np.uint8)
+        top = np.repeat(tex[:, :, None], 3, axis=2)
+        frozen_line = top[-1:, :, :]
+        streak = np.repeat(frozen_line, h - 140, axis=0)
+        tile_frozen = np.concatenate([top, streak], axis=0)
+        is_f, start_r, run_l = detect_frozen_scanlines(tile_frozen, min_run_rows=32)
+        self.assertTrue(is_f)
+        self.assertGreaterEqual(start_r, 138)
+        self.assertGreaterEqual(run_l, 90)
+
+        # Uniform flat sky / clear border must NOT trigger frozen-scanline detector
+        flat_sky = np.full((h, w, 3), 210, dtype=np.uint8)
+        flat_sky[:, :, 2] = 235
+        noise = rng.integers(-1, 2, size=(h, w, 3), dtype=np.int16)
+        flat_sky = np.clip(flat_sky.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+        is_flat_f, _, _ = detect_frozen_scanlines(flat_sky, min_run_rows=32)
+        self.assertFalse(is_flat_f)
+
+        # Frozen streak tails in adjacent tiles must not produce false ncc=1.0 seam match
+        prev_tile = np.repeat(frozen_line, 260, axis=0)
+        prev_tile[:140] = top
+        next_tile = np.repeat(frozen_line, 260, axis=0)
+        _, _, stats = register_and_blend_seam(
+            prev_rgb=prev_tile,
+            next_rgb=next_tile,
+            prev_ir=None,
+            next_ir=None,
+            expected_overlap_px=100,
+            dpi=400,
+        )
+        self.assertTrue(stats.fallback)
+
+    def test_scan_strip_overview_wait_ready_and_retry(self) -> None:
+        class _ContRetryMock(_MockCoolscanTransport):
+            def __init__(self) -> None:
+                super().__init__(product="LS-4000 ED", bcd_device=0x0110)
+                self._failed_first_kind2 = False
+
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+            ) -> tuple[bytes, SenseInfo]:
+                op = cdb[0]
+                if op == 0x24:
+                    w = data_out[8:58]
+                    if w[42] == 0x02 and not self._failed_first_kind2:
+                        self._failed_first_kind2 = True
+                        self.cdbs.append((op, cdb, data_out))
+                        return b"", decode_sense(b"\x05\x05\x26\x00")
+                if op == 0x28:
+                    w1 = self._active_windows.get(1, {})
+                    if w1.get("scan_kind") == 0x02:
+                        self.cdbs.append((op, cdb, data_out))
+                        cont_lw = 96
+                        line_bytes = cont_lw * 3 * 2
+                        n_lines = max(1, alloc_len // line_bytes)
+                        vals = np.full((n_lines, 3, cont_lw), 12000, dtype=">u2")
+                        raw = vals.tobytes()
+                        if len(raw) < alloc_len:
+                            raw = raw + bytes(alloc_len - len(raw))
+                        return raw[:alloc_len], _ok_sense()
+                return super().execute_cdb(cdb, direction=direction, data_out=data_out, alloc_len=alloc_len)
+
+        t = _ContRetryMock()
+        scanner = CoolscanScanner(transport=t)
+        res = scanner.scan_strip_overview()
+        self.assertEqual(res.dpi, 97)
+        self.assertGreaterEqual(t.abort_calls, 1)
+
+        # Verify wait_ready (0x00) runs after final E0/B4(0) + C1 before RELEASE (0x17)
+        b4_off_indices = [
+            idx for idx, (op, cdb, data_out) in enumerate(t.cdbs)
+            if op == 0xE0 and len(cdb) > 2 and cdb[2] == 0xB4 and data_out == bytes(9)
+        ]
+        self.assertGreaterEqual(len(b4_off_indices), 2)
+        last_b4_off = b4_off_indices[-1]
+        tail_ops = [op for op, _, _ in t.cdbs[last_b4_off:]]
+        self.assertIn(0xC1, tail_ops)
+        self.assertIn(0x00, tail_ops)
+        self.assertIn(0x17, tail_ops)
+        self.assertLess(tail_ops.index(0xC1), tail_ops.index(0x00))
+        self.assertLess(tail_ops.index(0x00), tail_ops.index(0x17))
+
+    def test_ls4000_overlapped_cancel_and_recover(self) -> None:
+        import ctypes
+        from unittest.mock import patch
+
+        class _FakeKernel32:
+            def __init__(self) -> None:
+                self.create_calls: list[tuple[str, int, int]] = []
+                self.closed_handles: list[int] = []
+                self.cancel_calls: list[int] = []
+                self.ioctl_calls: list[tuple[int, int, bool]] = []
+                self._next_handle = 100
+                self._next_event = 900
+                self._last_error = 0
+                self.fail_cmd_with_995 = False
+                self.pending_once = True
+                self._pending_in_buf = None
+
+            def CreateFileW(self, path, access, share, sec, disp, flags, tmpl):
+                self.create_calls.append((path, share, flags))
+                self._next_handle += 1
+                return self._next_handle
+
+            def CloseHandle(self, h):
+                val = int(h.value) if hasattr(h, "value") else int(h)
+                self.closed_handles.append(val)
+                return 1
+
+            def CreateEventW(self, sec, manual_reset, initial_state, name):
+                self._next_event += 1
+                return self._next_event
+
+            def CancelIoEx(self, handle, lp_overlapped):
+                val = int(handle.value) if hasattr(handle, "value") else int(handle)
+                self.cancel_calls.append(val)
+                return 1
+
+            def DeviceIoControl(self, handle, ioctl, in_buf, in_size, out_buf, out_size, ret_ptr, ov_ptr):
+                val = int(handle.value) if hasattr(handle, "value") else int(handle)
+                self.ioctl_calls.append((val, int(ioctl), ov_ptr is not None))
+                if int(ioctl) == IOCTL_SCSISCAN_SET_TIMEOUT:
+                    return 1
+                if int(ioctl) == IOCTL_SCSISCAN_CMD:
+                    if ov_ptr is not None and self.pending_once:
+                        self.pending_once = False
+                        self._pending_in_buf = in_buf
+                        self._last_error = ERROR_IO_PENDING
+                        return 0
+                    if self.fail_cmd_with_995:
+                        self._last_error = ERROR_OPERATION_ABORTED
+                        return 0
+                    from coolscan.scsi_transport import _SCSISCAN_CMD
+                    cmd = ctypes.cast(in_buf, ctypes.POINTER(_SCSISCAN_CMD)).contents
+                    cmd.pSrbStatus[0] = SRB_STATUS_SUCCESS
+                    return 1
+                return 1
+
+            def GetOverlappedResult(self, handle, ov_ptr, ret_ptr, wait):
+                if self.fail_cmd_with_995:
+                    self._last_error = ERROR_OPERATION_ABORTED
+                    return 0
+                if self._pending_in_buf is not None:
+                    from coolscan.scsi_transport import _SCSISCAN_CMD
+                    cmd = ctypes.cast(self._pending_in_buf, ctypes.POINTER(_SCSISCAN_CMD)).contents
+                    cmd.pSrbStatus[0] = SRB_STATUS_SUCCESS
+                    self._pending_in_buf = None
+                return 1
+
+        fake_k32 = _FakeKernel32()
+        summary = DeviceSummary(
+            device_path=r"\\.\Scanner0",
+            bus_type="firewire",
+            model_name="Coolscan 4000 ED (LS-4000)",
+            product_code="LS-4000",
+        )
+        tr = ScsiScanTransport(device_path=r"\\.\Scanner0")
+        tr._k32 = fake_k32
+        with (
+            patch.object(ScsiScanTransport, "discover", return_value=[summary]),
+            patch("coolscan.scsi_transport.ctypes.get_last_error", side_effect=lambda: fake_k32._last_error),
+        ):
+            tr.open()
+            self.assertTrue(tr.is_open)
+            self.assertEqual(fake_k32.create_calls[-1][2], FILE_FLAG_OVERLAPPED)
+            self.assertTrue(any(c[1] == IOCTL_SCSISCAN_SET_TIMEOUT and c[2] for c in fake_k32.ioctl_calls))
+
+            # ERROR_IO_PENDING -> GetOverlappedResult completes cleanly
+            _, sense_ok = tr.execute_cdb(bytes(6), direction=ScannerTransport.DIR_NONE)
+            self.assertTrue(sense_ok.is_ok)
+            self.assertFalse(tr.needs_recovery)
+
+            # ERROR_OPERATION_ABORTED (995) -> ScsiTransportError(aborted=True) and needs_recovery=True
+            fake_k32.fail_cmd_with_995 = True
+            fake_k32.pending_once = True
+            with self.assertRaises(ScsiTransportError) as ctx:
+                tr.execute_cdb(bytes(6), direction=ScannerTransport.DIR_NONE)
+            self.assertTrue(ctx.exception.is_aborted)
+            self.assertFalse(ctx.exception.is_disconnected)
+            self.assertEqual(ctx.exception.winerror, ERROR_OPERATION_ABORTED)
+            self.assertTrue(tr.needs_recovery)
+
+            # recover() cancels, closes, reopens OVERLAPPED, resets timeouts, clears needs_recovery
+            fake_k32.fail_cmd_with_995 = False
+            prev_opens = len(fake_k32.create_calls)
+            tr.recover()
+            self.assertFalse(tr.needs_recovery)
+            self.assertTrue(tr.is_open)
+            self.assertGreaterEqual(len(fake_k32.cancel_calls), 1)
+            self.assertEqual(len(fake_k32.create_calls), prev_opens + 1)
+            self.assertEqual(fake_k32.create_calls[-1][2], FILE_FLAG_OVERLAPPED)
+
+        # High-level CoolscanScanner abort/recover across both LS-4000 and LS-50
+        class _AbortInjectMock(_MockCoolscanTransport):
+            def __init__(self, product: str) -> None:
+                super().__init__(product=product, bcd_device=0x0110)
+                self.abort_on_op: Optional[int] = None
+                self.inject_seq_err_op: Optional[int] = None
+                self.needs_recovery: bool = False
+                self.recover_calls: int = 0
+                self._rd_hits = 0
+
+            def recover(self) -> None:
+                self.recover_calls += 1
+                self.needs_recovery = False
+
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+            ) -> tuple[bytes, SenseInfo]:
+                op = cdb[0]
+                if self.inject_seq_err_op is not None and op == self.inject_seq_err_op:
+                    self.inject_seq_err_op = None
+                    self.cdbs.append((op, cdb, data_out))
+                    return b"", decode_sense(b"\x05\x05\x2C\x00")
+                if self.abort_on_op is not None and op == self.abort_on_op:
+                    if op != 0x28 or self._rd_hits >= 1:
+                        self.abort_on_op = None
+                        self.needs_recovery = True
+                        raise ScsiTransportError("Injected WinError 995", winerror=995, aborted=True)
+                    self._rd_hits += 1
+                if op == 0x28 and self._active_windows.get(1, {}).get("scan_kind") == 0x02:
+                    self.cdbs.append((op, cdb, data_out))
+                    cont_lw = 96
+                    n_lines = max(1, alloc_len // (cont_lw * 6))
+                    raw = np.full((n_lines, 3, cont_lw), 12000, dtype=">u2").tobytes()
+                    return raw[:alloc_len].ljust(alloc_len, b"\x00"), _ok_sense()
+                return super().execute_cdb(cdb, direction=direction, data_out=data_out, alloc_len=alloc_len)
+
+        for product in ("LS-4000 ED", "LS-50 ED"):
+            tm = _AbortInjectMock(product=product)
+            sc = CoolscanScanner(transport=tm)
+
+            # 1) Cancel via WinError 995 mid-scan_window -> InterruptedError + recover + abort(0xC0)
+            tm.abort_on_op = 0x28
+            with self.assertRaises(InterruptedError):
+                sc.scan_window(0.0, 2.5, 25.06, 20.0, dpi=400, include_ir=False, skip_ae=True)
+            self.assertGreaterEqual(tm.recover_calls, 1)
+            self.assertGreaterEqual(tm.abort_calls, 1)
+            self.assertFalse(tm.needs_recovery)
+
+            # Subsequent scan recovers even if 0x05/2C/00 lingers on MODE SELECT
+            tm.inject_seq_err_op = 0x15
+            res_after = sc.scan_window(0.0, 2.5, 25.06, 20.0, dpi=400, include_ir=False, skip_ae=True)
+            self.assertGreater(res_after.height_px, 0)
+
+            # 2) Cancel via WinError 995 mid-panorama -> InterruptedError + recover + cleanup
+            tm.abort_on_op = 0x28
+            tm._rd_hits = 0
+            with self.assertRaises(InterruptedError):
+                sc.scan_window(0.0, 2.5, 25.06, 65.0, dpi=400, include_ir=False, skip_ae=True)
+            self.assertFalse(tm.needs_recovery)
+
+            # 3) Cancel via WinError 995 mid-97-DPI overview -> InterruptedError + recover + B4(0) cleanup
+            tm.abort_on_op = 0x28
+            tm._rd_hits = 0
+            prev_rec = tm.recover_calls
+            with self.assertRaises(InterruptedError):
+                sc.scan_strip_overview()
+            self.assertGreater(tm.recover_calls, prev_rec)
+            self.assertFalse(tm.needs_recovery)
+            res_ov = sc.scan_strip_overview()
+            self.assertEqual(res_ov.dpi, 97)
+
+            # 4) Cancel via WinError 995 in autofocus, measure_auto_exposure, eject_film
+            for abort_op, fn in (
+                (0xC1, lambda: sc.autofocus(12.0, 20.0)),
+                (0x1B, lambda: sc.measure_auto_exposure(0, 0, 1000, 1000, 400)),
+                (0xC1, lambda: sc.eject_film()),
+            ):
+                tm.abort_on_op = abort_op
+                with self.assertRaises(InterruptedError):
+                    fn()
+                self.assertFalse(tm.needs_recovery)
+
+        # Multisampling uint32 path in single-tile scan_window (LS-4000)
+        tm_ms = _AbortInjectMock(product="LS-4000 ED")
+        sc_ms = CoolscanScanner(transport=tm_ms)
+        res_ms2 = sc_ms.scan_window(0.0, 2.5, 25.06, 20.0, dpi=400, include_ir=True, multisampling=2, skip_ae=True)
+        self.assertEqual(res_ms2.multisampling, 2)
+        self.assertEqual(res_ms2.rgb.dtype, np.uint16)
+        self.assertIsNotNone(res_ms2.ir)
+        self.assertEqual(res_ms2.ir.dtype, np.uint16)
+
+    def test_qsettings_ls4000_y_offset_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "legacy_settings.ini")
+            legacy = QSettings(ini_path, QSettings.IniFormat)
+            legacy.setValue("strip/y_offset_LS-4000", -1.50)
+            legacy.setValue("strip/y_offset_LS-50", 1.85)
+            legacy.sync()
+
+            win = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                self.assertAlmostEqual(
+                    win._saved_y_offsets["LS-4000"],
+                    float(CoolscanScanner.LS4000_Y_OFFSET_MM),
+                    places=2,
+                )
+                self.assertAlmostEqual(win._saved_y_offsets["LS-50"], 1.85, places=2)
+                self.assertNotIn("schema_version", win._saved_y_offsets)
+
+                check_s = QSettings(ini_path, QSettings.IniFormat)
+                self.assertEqual(check_s.value("strip/y_offset_schema_version", type=int), 2)
+                self.assertAlmostEqual(
+                    float(check_s.value("strip/y_offset_LS-4000", type=float)),
+                    float(CoolscanScanner.LS4000_Y_OFFSET_MM),
+                    places=2,
+                )
+
+                # User custom value after migration must be preserved across reloads
+                win._saved_y_offsets["LS-4000"] = 4.25
+                win._save_settings()
+            finally:
+                win._export_worker.stop()
+                win._export_worker.wait(5000)
+                win._preview_worker.stop()
+                win._preview_worker.wait(5000)
+                win.close()
+
+            win2 = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                self.assertAlmostEqual(win2._saved_y_offsets["LS-4000"], 4.25, places=2)
+                self.assertAlmostEqual(win2._saved_y_offsets["LS-50"], 1.85, places=2)
+            finally:
+                win2._export_worker.stop()
+                win2._export_worker.wait(5000)
+                win2._preview_worker.stop()
+                win2._preview_worker.wait(5000)
+                win2.close()
+
+    def test_overview_leading_edge_prepend_ls4000_and_ls50(self) -> None:
+        from coolscan.scanner import prepend_leading_edge_to_overview
+
+        # 1) Pure function accuracy + tone/brightness match + blank leader skip
+        ov_h_mm = 190.0
+        probe_h_mm = 22.0
+        w_ov = 96
+        h_ov = 712
+        mm_per_px = ov_h_mm / h_ov
+        probe_h_px = int(round(probe_h_mm / (25.4 / 200.0)))
+        probe_w_px = 196
+
+        yp = np.linspace(0.0, probe_h_mm, probe_h_px, dtype=np.float32)[:, None]
+        xp = np.linspace(0.0, 25.0, probe_w_px, dtype=np.float32)[None, :]
+        tex_p = 0.45 + 0.25 * np.sin(yp * 0.85 + 0.04 * yp * yp) * np.cos(xp * 0.42) + 0.14 * np.sin((yp + xp) * 0.55)
+        probe_u16 = np.clip(np.stack([tex_p * 1.12, tex_p * 0.92, tex_p * 0.85], axis=-1) * 42000.0 + 4000.0, 0, 65535).astype(np.uint16)
+
+        lead_true_mm = 5.2
+        yo = np.linspace(lead_true_mm, lead_true_mm + ov_h_mm, h_ov, dtype=np.float32)[:, None]
+        xo = np.linspace(0.0, 25.0, w_ov, dtype=np.float32)[None, :]
+        tex_o = 0.45 + 0.25 * np.sin(yo * 0.85 + 0.04 * yo * yo) * np.cos(xo * 0.42) + 0.14 * np.sin((yo + xo) * 0.55)
+        ov_u8 = np.clip(np.stack([tex_o, tex_o, tex_o], axis=-1) * 210.0 + 15.0, 0, 255).astype(np.uint8)
+
+        merged, prepended_mm, measured_off, conf = prepend_leading_edge_to_overview(
+            overview_rgb=ov_u8,
+            overview_h_mm=ov_h_mm,
+            probe_rgb=probe_u16,
+            probe_h_mm=probe_h_mm,
+            y_scale=1.0,
+        )
+        self.assertIsNotNone(merged)
+        assert merged is not None
+        self.assertGreater(conf, 0.90)
+        self.assertAlmostEqual(prepended_mm, lead_true_mm, delta=0.45)
+        self.assertIsNotNone(measured_off)
+        self.assertAlmostEqual(float(measured_off), lead_true_mm, delta=0.45)
+        self.assertEqual(merged.shape[1:], ov_u8.shape[1:])
+        self.assertGreater(merged.shape[0], ov_u8.shape[0])
+
+        # Blank leader must safely skip without merging
+        blank_ov = np.full_like(ov_u8, 200)
+        m_b, p_b, off_b, _ = prepend_leading_edge_to_overview(blank_ov, ov_h_mm, probe_u16, probe_h_mm)
+        self.assertIsNone(m_b)
+        self.assertEqual(p_b, 0.0)
+        self.assertIsNone(off_b)
+
+        # 2) Mocked hardware E2E for both LS-4000 (lead=5.0mm) and LS-50 (lead=2.5mm)
+        class _LeadMockTransport(_MockCoolscanTransport):
+            def __init__(self, product: str, overview_start_mm: float) -> None:
+                super().__init__(product=product, bcd_device=0x0110)
+                self._overview_start_mm = float(overview_start_mm)
+
+            def _pattern(self, phys_y_mud: np.ndarray, phys_x_mud: np.ndarray) -> np.ndarray:
+                ym = phys_y_mud * (25.4 / 4000.0)
+                xm = phys_x_mud * (25.4 / 4000.0)
+                return (
+                    0.45
+                    + 0.28 * np.sin(ym * 0.72 + 0.025 * ym * ym) * np.cos(xm * 0.35)
+                    + 0.14 * np.cos((ym - xm) * 0.50)
+                )
+
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+            ) -> tuple[bytes, SenseInfo]:
+                op = cdb[0]
+                if op == 0x28:
+                    w1 = self._active_windows.get(1, {})
+                    if w1.get("scan_kind") == 0x02:
+                        self.cdbs.append((op, cdb, data_out))
+                        start_mud = self._overview_start_mm * 4000.0 / 25.4
+                        if self._is_ls50:
+                            line_bytes = 1024
+                            n_lines = max(1, alloc_len // line_bytes)
+                            pitch_mud = 4000.0 / 97.0
+                            ys = (start_mud + (self._read_cursor_y + np.arange(n_lines)) * pitch_mud).astype(np.float32)[:, None]
+                            # _decode_ved_overview_data extracts [6:6+96*3*2] -> (n,3,96) -> [:, -3::-1, :]
+                            valid_w = 96
+                            xs = np.linspace(0.0, 3946.0, valid_w, dtype=np.float32)[None, :]
+                            vals = np.clip(self._pattern(ys, xs) * 12000.0, 400, 15000).astype(">u2")
+                            rgb16 = np.zeros((n_lines, 3, valid_w), dtype=">u2")
+                            for c in range(3):
+                                rgb16[:, c, :] = vals
+                            blocks = np.zeros((n_lines, line_bytes), dtype=np.uint8)
+                            blocks[:, 6 : 6 + valid_w * 3 * 2] = np.frombuffer(rgb16.tobytes(), dtype=np.uint8).reshape(n_lines, valid_w * 3 * 2)
+                            self._read_cursor_y += n_lines
+                            raw = blocks.tobytes()
+                            return raw[:alloc_len], _ok_sense()
+                        else:
+                            cont_lw = 96
+                            line_bytes = cont_lw * 3 * 2
+                            n_lines = max(1, alloc_len // line_bytes)
+                            pitch_mud = 42.0
+                            ys = (start_mud + (self._read_cursor_y + np.arange(n_lines)) * pitch_mud).astype(np.float32)[:, None]
+                            xs = np.linspace(0.0, 3946.0, cont_lw, dtype=np.float32)[None, :]
+                            vals = np.clip(self._pattern(ys, xs) * 12000.0, 400, 15000).astype(">u2")
+                            block = np.zeros((n_lines, 3, cont_lw), dtype=">u2")
+                            for c in range(3):
+                                block[:, c, :] = vals
+                            self._read_cursor_y += n_lines
+                            raw = block.tobytes()
+                            return raw[:alloc_len].ljust(alloc_len, b"\x00"), _ok_sense()
+
+                    # scan_kind == 0x01: share exact same physical pattern function
+                    pitch = max(1, 4000 // max(100, int(w1.get("x_res", 400))))
+                    lw = max(2, int(w1.get("w_mud", 4000)) // pitch)
+                    lh = max(2, int(w1.get("h_mud", 4000)) // pitch)
+                    y_off = int(w1.get("y_off", 0))
+                    bpp = int(w1.get("bpp", 14))
+                    n_colors = max(1, len(self._last_scan_windows))
+                    bytes_per_px = 2 if bpp > 8 else 1
+                    line_bytes = n_colors * lw * bytes_per_px
+                    n_lines = max(1, min(lh - self._read_cursor_y, alloc_len // max(1, line_bytes)))
+                    phys_y_off = float(y_off) / 1.0195 if self._is_ls50 else float(y_off)
+                    ys = (phys_y_off + (self._read_cursor_y + np.arange(n_lines)) * pitch).astype(np.float32)[:, None]
+                    xs = np.linspace(0.0, 3946.0, lw, dtype=np.float32)[None, :]
+                    vals = np.clip(self._pattern(ys, xs) * (12000.0 if bytes_per_px == 2 else 220.0), 400 if bytes_per_px == 2 else 10, 15000 if bytes_per_px == 2 else 245)
+                    self._read_cursor_y += n_lines
+                    if bytes_per_px == 2:
+                        vals_q = vals.astype(">u2")
+                        block = np.zeros((n_colors, n_lines, lw) if self._is_ls50 else (n_lines, n_colors, lw), dtype=">u2")
+                        for c in range(n_colors):
+                            if self._is_ls50:
+                                block[c] = vals_q
+                            else:
+                                block[:, c, :] = vals_q
+                    else:
+                        vals_q = vals.astype(np.uint8)
+                        block = np.zeros((n_colors, n_lines, lw) if self._is_ls50 else (n_lines, n_colors, lw), dtype=np.uint8)
+                        for c in range(n_colors):
+                            if self._is_ls50:
+                                block[c] = vals_q
+                            else:
+                                block[:, c, :] = vals_q
+                    raw = block.tobytes()
+                    return raw[:alloc_len].ljust(alloc_len, b"\x00"), _ok_sense()
+                return super().execute_cdb(cdb, direction=direction, data_out=data_out, alloc_len=alloc_len)
+
+        for product, true_lead_mm, y_scale in [("LS-4000 ED", 5.0, 1.0), ("LS-50 ED", 2.5, 1.0195)]:
+            tm = _LeadMockTransport(product=product, overview_start_mm=true_lead_mm)
+            sc = CoolscanScanner(transport=tm)
+            default_off = sc.default_y_offset_mm()
+
+            res_ov = sc.scan_strip_overview()
+            self.assertGreater(res_ov.lead_prepended_mm, 0.5)
+            self.assertAlmostEqual(res_ov.lead_prepended_mm, true_lead_mm, delta=0.55)
+            # Leading-edge prepend must NOT overwrite user/default linear y_offset
+            self.assertAlmostEqual(sc.get_y_offset_mm(), default_off, places=2)
+
+            # calibrate_strip_y_offset accounts for overview_lead_mm and yields exact linear y_offset
+            sw_before = len(tm.set_window_calls)
+            cal_m, cal_c, cal_f = sc.calibrate_strip_y_offset(res_ov)
+            self.assertGreater(len(tm.set_window_calls), sw_before)
+            self.assertEqual(cal_f, 1)
+            self.assertGreaterEqual(cal_c, 0.55)
+            self.assertIsNotNone(cal_m)
+            self.assertAlmostEqual(float(cal_m), true_lead_mm * y_scale, delta=0.55)
+            self.assertAlmostEqual(sc.get_y_offset_mm(), float(cal_m), places=2)
+
+            # Single frame at y=0.0 on merged overview must start right near hw_y=0mm
+            res_f1 = sc.scan_window(0.0, 0.0, 25.06, 25.0, dpi=400, include_ir=False, skip_ae=True)
+            self.assertLess(res_f1.y_mm, 0.6)
+
+            # Downstream frame at y=60.0 must map cleanly to physical 60.0mm
+            res_f2 = sc.scan_window(0.0, 60.0, 25.06, 25.0, dpi=400, include_ir=False, skip_ae=True)
+            self.assertAlmostEqual(res_f2.y_mm / y_scale, 60.0, delta=0.6)
+
+            # Panorama starting at y=0.0 must also anchor tile 0 near hw_y=0mm
+            res_pano = sc.scan_window(0.0, 0.0, 25.06, 65.0, dpi=400, include_ir=False, skip_ae=True)
+            self.assertEqual(res_pano.tile_count, 2)
+            self.assertLess(res_pano.y_mm, 0.6)
 
 
 if __name__ == "__main__":

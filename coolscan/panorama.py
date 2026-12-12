@@ -134,6 +134,47 @@ def shift_ccd_axis(arr: np.ndarray, dx: int) -> np.ndarray:
     return np.ascontiguousarray(padded[:, start : start + width])
 
 
+def detect_frozen_scanlines(
+    rgb: np.ndarray,
+    min_run_rows: int = 32,
+    row_delta_thr: float = 0.005,
+    ccd_std_thr: float = 0.02,
+) -> tuple[bool, int, int]:
+    """Detect consecutive frozen scanlines (stuck carriage streaking) in central 70% CCD width."""
+    if rgb is None or rgb.ndim < 2 or rgb.shape[0] < int(min_run_rows) + 1 or rgb.shape[1] < 4:
+        return False, 0, 0
+    w = rgb.shape[1]
+    x0 = max(0, int(round(w * 0.15)))
+    x1 = min(w, int(round(w * 0.85)))
+    if (x1 - x0) < 4:
+        x0, x1 = 0, w
+    center = _to_luma_01(rgb[:, x0:x1])
+    row_deltas = np.mean(np.abs(np.diff(center, axis=0)), axis=1)
+    frozen_mask = row_deltas < float(row_delta_thr)
+    if not np.any(frozen_mask):
+        return False, 0, 0
+
+    padded = np.concatenate([[False], frozen_mask, [False]])
+    edges = np.diff(padded.astype(np.int8))
+    starts = np.where(edges == 1)[0]
+    ends = np.where(edges == -1)[0]
+    best_start = 0
+    best_len = 0
+    for s, e in zip(starts, ends):
+        run_len = int(e - s)
+        if run_len < int(min_run_rows):
+            continue
+        band = center[int(s) : int(e) + 1, :]
+        ccd_std = float(np.std(np.mean(band, axis=0)))
+        if ccd_std > float(ccd_std_thr) and run_len > best_len:
+            best_len = run_len
+            best_start = int(s)
+
+    if best_len >= int(min_run_rows):
+        return True, best_start, best_len
+    return False, 0, 0
+
+
 def _to_luma_01(rgb: np.ndarray) -> np.ndarray:
     """Convert uint8/uint16 RGB (H, W, 3) or 2D slice to float32 luma in [0, 1]."""
     arr = rgb.astype(np.float32)
@@ -329,11 +370,18 @@ def register_and_blend_seam(
         hay_std = float(np.std(hay_luma))
         tpl_y_std = float(np.std(tpl_luma - np.mean(tpl_luma, axis=0, keepdims=True)))
         hay_y_std = float(np.std(hay_luma - np.mean(hay_luma, axis=0, keepdims=True)))
+        tpl_row_delta = (
+            float(np.mean(np.abs(np.diff(tpl_luma, axis=0))))
+            if tpl_luma.shape[0] >= 2
+            else 0.0
+        )
+        tpl_not_frozen = not (tpl_row_delta < 0.005 and tpl_std > 0.02 and tpl_y_std < 0.05 * tpl_std)
         if (
             tpl_std >= min_std
             and hay_std >= min_std
             and tpl_y_std >= max(float(min_std), 0.05 * tpl_std)
             and hay_y_std >= min_std
+            and tpl_not_frozen
         ):
             peak_valid = True
             ds = max(1, int(round(float(w) / 600.0)))
@@ -412,6 +460,25 @@ def register_and_blend_seam(
                 excl_y = max(3, int(round(1.5 * px_per_mm)))
                 peak_valid = _is_ncc_peak_distinct_y(ncc_map, best_rx, best_ry, best_ncc, excl_y)
 
+            if peak_valid and best_ncc >= min_ncc:
+                matched_h, matched_w = tpl_luma.shape[:2]
+                if (
+                    0 <= int(best_ry)
+                    and (int(best_ry) + matched_h) <= hay_luma.shape[0]
+                    and 0 <= int(best_rx)
+                    and (int(best_rx) + matched_w) <= hay_luma.shape[1]
+                ):
+                    hay_matched = hay_luma[int(best_ry) : int(best_ry) + matched_h, int(best_rx) : int(best_rx) + matched_w]
+                    hm_std = float(np.std(hay_matched))
+                    hm_y_std = float(np.std(hay_matched - np.mean(hay_matched, axis=0, keepdims=True)))
+                    hm_row_delta = (
+                        float(np.mean(np.abs(np.diff(hay_matched, axis=0))))
+                        if matched_h >= 2
+                        else 0.0
+                    )
+                    if hm_y_std < max(float(min_std), 0.05 * hm_std) or (hm_row_delta < 0.005 and hm_std > 0.02 and hm_y_std < 0.05 * hm_std):
+                        peak_valid = False
+                        fallback = True
             if peak_valid and best_ncc >= min_ncc:
                 raw_seam_start = (sy0 + int(best_ry)) - tpl_top
                 min_seam_start = max(0, hp - hn + 1)
