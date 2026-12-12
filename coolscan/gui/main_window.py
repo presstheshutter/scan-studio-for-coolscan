@@ -37,6 +37,7 @@ from PyQt5.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -47,6 +48,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .. import __version__
+from ..panorama import estimate_panorama_tile_count
 from ..processing import (
     RenderParams,
     _is_positive_film,
@@ -281,7 +283,7 @@ class FilmPollWorker(QThread):
         try:
             self.scanner.cancel_pending_io()
         except Exception as exc:
-            self.cancelFailed.emit(f"USB I/O 취소 요청 실패: {exc}")
+            self.cancelFailed.emit(f"스캐너 I/O 취소 요청 실패: {exc}")
 
     def run(self) -> None:
         if not self.usb_lock.acquire(blocking=False):
@@ -302,8 +304,8 @@ class ScanWorker(QThread):
     diagnosticsReady = pyqtSignal(object)
     stripReady = pyqtSignal(object)
     yOffsetCalibrated = pyqtSignal(object, float, int)
-    frameScanned = pyqtSignal(int, object)
-    framePreviewed = pyqtSignal(int, object)
+    frameScanned = pyqtSignal(int, object, float)
+    framePreviewed = pyqtSignal(int, object, float)
     finishedTask = pyqtSignal(str, bool, str, object)
     cancelFailed = pyqtSignal(str)
 
@@ -330,7 +332,7 @@ class ScanWorker(QThread):
         try:
             self.scanner.cancel_pending_io()
         except Exception as exc:
-            self.cancelFailed.emit(f"USB I/O 취소 요청 실패: {exc}")
+            self.cancelFailed.emit(f"스캐너 I/O 취소 요청 실패: {exc}")
 
     def _emit_prog(self, frac: float, msg: str) -> None:
         self.progressChanged.emit(max(0, min(100, int(round(frac * 100)))), msg)
@@ -364,6 +366,7 @@ class ScanWorker(QThread):
                     self.scan_cfg.get("strip_height_mm", getattr(self.scanner, "max_x_mm", 25.06))
                 )
                 auto_y_cal = bool(self.scan_cfg.get("auto_y_calibrate", False))
+                prepend_lead = bool(self.scan_cfg.get("prepend_lead", False))
                 if not auto_y_cal:
                     res = self.scanner.scan_strip_overview(
                         dpi=dpi,
@@ -371,12 +374,15 @@ class ScanWorker(QThread):
                         height_mm=height_mm,
                         cancel_event=self.cancel_event,
                         progress_cb=self._emit_prog,
+                        prepend_lead=prepend_lead,
                     )
                     self.stripReady.emit(res)
+                    lead_mm = float(getattr(res, "lead_prepended_mm", 0.0) or 0.0)
+                    lead_suffix = f", 선단 +{lead_mm:.1f} mm 복구" if lead_mm > 0.0 else ""
                     self.finishedTask.emit(
                         self.action,
                         True,
-                        f"통스트립 프리뷰 완료 ({res.width_px}x{res.height_px}, {res.elapsed_s:.2f}s)",
+                        f"통스트립 프리뷰 완료 ({res.width_px}x{res.height_px}{lead_suffix}, {res.elapsed_s:.2f}s)",
                         None,
                     )
                 else:
@@ -386,22 +392,25 @@ class ScanWorker(QThread):
                         height_mm=height_mm,
                         cancel_event=self.cancel_event,
                         progress_cb=lambda frac, msg: self._emit_prog(0.65 * frac, msg),
+                        prepend_lead=prepend_lead,
                     )
                     self.stripReady.emit(res)
+                    lead_mm = float(getattr(res, "lead_prepended_mm", 0.0) or 0.0)
                     measured, conf, used_frame = self.scanner.calibrate_strip_y_offset(
                         res,
                         cancel_event=self.cancel_event,
                         progress_cb=lambda frac, msg: self._emit_prog(0.65 + 0.35 * frac, msg),
                     )
                     self.yOffsetCalibrated.emit(measured, float(conf), int(used_frame))
+                    lead_suffix = f" · 선단 +{lead_mm:.1f} mm 복구" if lead_mm > 0.0 else ""
                     if measured is not None:
                         done_msg = (
                             f"통스트립 프리뷰 및 자동 Y보정 완료 "
-                            f"({measured:+.2f} mm, 신뢰도 {conf:.2f}, F{used_frame} · {res.elapsed_s:.2f}s)"
+                            f"({measured:+.2f} mm, 신뢰도 {conf:.2f}, F{used_frame}{lead_suffix} · {res.elapsed_s:.2f}s)"
                         )
                     else:
                         done_msg = (
-                            f"통스트립 프리뷰 완료 (자동 Y보정 신뢰도 낮음 {conf:.2f} — 기존 오프셋 유지)"
+                            f"통스트립 프리뷰 완료 (자동 Y보정 신뢰도 낮음 {conf:.2f} — 기존 오프셋 유지{lead_suffix})"
                         )
                     self._emit_prog(1.0, "통스트립 프리뷰 완료")
                     self.finishedTask.emit(self.action, True, done_msg, None)
@@ -422,7 +431,7 @@ class ScanWorker(QThread):
                     progress_cb=self._emit_prog,
                     skip_ae=True,
                 )
-                self.framePreviewed.emit(box.index, res)
+                self.framePreviewed.emit(box.index, res, float(box.length_mm))
                 self._emit_prog(1.0, "빠른 프리뷰 완료")
                 self.finishedTask.emit(
                     self.action,
@@ -460,13 +469,13 @@ class ScanWorker(QThread):
                         cancel_event=self.cancel_event,
                         progress_cb=sub_cb,
                     )
-                    if float(res.h_mm) < float(box.length_mm) - 0.5:
+                    if float(res.h_mm) < float(box.length_mm) - (2.5 if getattr(res, "tile_count", 1) > 1 else 0.5):
                         self._emit_prog(
                             (i + 1) / max(1, total),
                             f"[F{box.index}] 스캐너 이송 한계(약 227 mm) 초과 — 끝 {box.length_mm - res.h_mm:.1f} mm는 물리적으로 스캔 불가",
                         )
                     self.scanned_success_count += 1
-                    self.frameScanned.emit(box.index, res)
+                    self.frameScanned.emit(box.index, res, float(box.length_mm))
 
                 self._emit_prog(1.0, "스캔 완료")
                 self.finishedTask.emit(self.action, True, f"{total}개 프레임 스캔 완료", None)
@@ -523,6 +532,7 @@ def _export_scan_result(
             film_type=params.film_type,
             diag=ir_diag,
             reconstruct_rgb=need_rgb,
+            keep_ir_aligned=dump_raw_ir,
         )
     else:
         work_rgb = raw_rgb
@@ -554,30 +564,49 @@ def _export_scan_result(
         "ir_diag": ir_diag,
     })
 
+    if ir_state is not None and not dump_raw_ir:
+        ir_state.pop("ir_aligned", None)
+        ir_state.pop("ir_aligned_u8", None)
+        ir_state.pop("valid_film_mask", None)
+        ir_state.pop("core_mask", None)
+
     saved_files: list[str] = []
     if fmt == "both":
         img16, img8 = develop_film_frame_pair(
             work_rgb, params, raw_ir=None, dpi=res.dpi, ir_state=ir_state
         )
+        if not dump_raw_ir:
+            ir_state = None
+            ir_mask = None
         tif_path = out_dir / f"{stem}.tif"
         save_image(img16, str(tif_path), dpi=res.dpi)
+        del img16
         saved_files.append(tif_path.name)
         jpg_path = out_dir / f"{stem}.jpg"
         save_image(img8, str(jpg_path), dpi=res.dpi, jpeg_quality=jpeg_quality)
+        del img8
         saved_files.append(jpg_path.name)
     elif fmt == "tif":
         img16 = develop_film_frame(
             work_rgb, params, raw_ir=None, output_16bit=True, dpi=res.dpi, ir_state=ir_state
         )
+        if not dump_raw_ir:
+            ir_state = None
+            ir_mask = None
         tif_path = out_dir / f"{stem}.tif"
         save_image(img16, str(tif_path), dpi=res.dpi)
+        del img16
         saved_files.append(tif_path.name)
     elif fmt == "jpg":
         img8 = develop_film_frame(
             work_rgb, params, raw_ir=None, output_16bit=False, dpi=res.dpi, ir_state=ir_state
         )
+        if not dump_raw_ir:
+            ir_state = None
+            ir_mask = None
         jpg_path = out_dir / f"{stem}.jpg"
         save_image(img8, str(jpg_path), dpi=res.dpi, jpeg_quality=jpeg_quality)
+        del img8
         saved_files.append(jpg_path.name)
 
     if dump_raw_ir:
@@ -594,6 +623,8 @@ def _export_scan_result(
             "elapsed_s": float(res.elapsed_s),
             "focus_pos": res.focus_pos,
             "multisampling": int(getattr(res, "multisampling", 1)),
+            "tile_count": int(getattr(res, "tile_count", 1)),
+            "stitch_info": getattr(res, "stitch_info", None),
             "oriented_shape": [int(raw_rgb.shape[0]), int(raw_rgb.shape[1]), int(raw_rgb.shape[2])],
         }
         dumped = save_raw_ir_dump(
@@ -710,6 +741,17 @@ class PreviewWorker(QThread):
     def clear_pending(self) -> None:
         with self._cond:
             self._pending_job = None
+
+    def inject_cached_analysis(self, analysis_key: Any, analysis_entry: dict[str, Any]) -> bool:
+        with self._cond:
+            if (
+                self._pending_job is not None
+                and self._pending_job.get("analysis_key") == analysis_key
+                and self._pending_job.get("cached_analysis") is None
+            ):
+                self._pending_job["cached_analysis"] = analysis_entry
+                return True
+            return False
 
     def stop(self) -> None:
         with self._cond:
@@ -876,6 +918,9 @@ class PreviewWorker(QThread):
 class CoolscanMainWindow(QMainWindow):
     """Scan Studio for coolscan main window with manual strip framing & C-41 develop."""
 
+    _Y_OFFSET_SCHEMA_KEY = "strip/y_offset_schema_version"
+    _Y_OFFSET_SCHEMA_VERSION = 2
+
     def __init__(
         self,
         initial_simulation: bool = False,
@@ -900,6 +945,7 @@ class CoolscanMainWindow(QMainWindow):
         self._worker: Optional[ScanWorker] = None
         self._poll_worker: Optional[FilmPollWorker] = None
         self._close_pending = False
+        self._export_stop_sent = False
         self._export_worker = ExportWorker(parent=self)
         self._export_worker.frameExported.connect(self._on_frame_exported)
         self._export_worker.exportFailed.connect(self._on_frame_export_failed)
@@ -913,6 +959,8 @@ class CoolscanMainWindow(QMainWindow):
         self._last_task_is_batch: bool = False
         self._session_scan_success_count: int = 0
         self._current_batch_start_num: int = 1
+        self._batch_scanned_indices: list[int] = []
+        self._pending_export_count: int = 0
         self._frame_start_nums: dict[int, int] = {}
 
         self._raw_strip_result: Optional[ScanResult] = None
@@ -987,8 +1035,8 @@ class CoolscanMainWindow(QMainWindow):
         toolbar = QFrame()
         toolbar.setStyleSheet("QFrame { background-color: #1c2029; border: 1px solid #2b3240; border-radius: 6px; }")
         tb_lay = QHBoxLayout(toolbar)
-        tb_lay.setContentsMargins(8, 4, 8, 4)
-        tb_lay.setSpacing(6)
+        tb_lay.setContentsMargins(6, 4, 6, 4)
+        tb_lay.setSpacing(4)
 
         title_lbl = QLabel("Scan Studio for coolscan")
         title_lbl.setFont(QFont("Malgun Gothic", 11, QFont.Bold))
@@ -1004,24 +1052,24 @@ class CoolscanMainWindow(QMainWindow):
         tb_lay.addWidget(self._status_badge)
 
         self._combo_scanner = QComboBox()
-        self._combo_scanner.setMinimumWidth(250)
+        self._combo_scanner.setMinimumWidth(140)
+        self._combo_scanner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._combo_scanner.setToolTip("연결된 Coolscan 스캐너(USB V ED / FireWire 4000 ED)를 선택합니다.")
         self._combo_scanner.currentIndexChanged.connect(self._on_scanner_selected)
-        tb_lay.addWidget(self._combo_scanner)
+        tb_lay.addWidget(self._combo_scanner, stretch=1)
 
         self._btn_refresh_devs = QPushButton("새로고침")
         self._btn_refresh_devs.setToolTip("USB 및 FireWire 스캐너 목록을 다시 검색합니다.")
         self._btn_refresh_devs.clicked.connect(lambda: self._refresh_scanner_list(preserve_selection=True))
         tb_lay.addWidget(self._btn_refresh_devs)
 
-        tb_lay.addStretch(1)
-
-        self._chk_auto_preview = QCheckBox("필름 감지 시 자동 프리뷰")
+        self._chk_auto_preview = QCheckBox("자동 프리뷰")
         self._chk_auto_preview.setChecked(True)
         self._chk_auto_preview.setToolTip("SA-21에 필름 삽입이 감지되면 자동으로 100 DPI 통스트립 프리뷰를 실행합니다.")
         tb_lay.addWidget(self._chk_auto_preview)
 
-        self._chk_sim = QCheckBox("시뮬레이션 모드 (실기기/필름 없이 테스트)")
+        self._chk_sim = QCheckBox("시뮬레이션")
+        self._chk_sim.setToolTip("실기기/필름 없이 가상 6컷 필름으로 전체 기능을 테스트합니다.")
         self._chk_sim.toggled.connect(self._on_sim_toggled)
         tb_lay.addWidget(self._chk_sim)
 
@@ -1062,22 +1110,22 @@ class CoolscanMainWindow(QMainWindow):
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        # Action row 1: Preview Scan, Auto-Align & Preset Buttons
-        row1 = QHBoxLayout()
-        row1.setSpacing(5)
+        # Action row 1a: Preview Scan, View, Auto-Align, Auto-Y & Zoom
+        row1a = QHBoxLayout()
+        row1a.setSpacing(5)
         self._btn_scan_strip = QPushButton("통스트립 프리뷰 스캔 (100 DPI)")
         self._btn_scan_strip.setObjectName("primaryBtn")
         self._btn_scan_strip.clicked.connect(self._on_scan_strip_clicked)
-        row1.addWidget(self._btn_scan_strip)
+        row1a.addWidget(self._btn_scan_strip)
 
         self._btn_toggle_strip_inv = QPushButton("보기: 반전 컬러")
         self._btn_toggle_strip_inv.clicked.connect(self._on_toggle_strip_view)
-        row1.addWidget(self._btn_toggle_strip_inv)
+        row1a.addWidget(self._btn_toggle_strip_inv)
 
         self._btn_auto_align = QPushButton("자동 위치 맞춤")
         self._btn_auto_align.setToolTip("통스트립 프리뷰의 프레임 경계를 분석해 시작 오프셋과 피치를 자동 정렬합니다.")
         self._btn_auto_align.clicked.connect(self._on_auto_align_frames_clicked)
-        row1.addWidget(self._btn_auto_align)
+        row1a.addWidget(self._btn_auto_align)
 
         self._chk_auto_y_cal = QCheckBox("프리뷰 시 자동 Y보정")
         self._chk_auto_y_cal.setChecked(False)
@@ -1085,15 +1133,17 @@ class CoolscanMainWindow(QMainWindow):
             "해제 시 현재와 동일하게 통스트립 프리뷰만 실행합니다. "
             "선택 시 프리뷰 직후 저해상도 1패스 프로브로 현재 스트립의 실제 Y 오프셋(mm)을 자동 측정·적용합니다."
         )
-        row1.addWidget(self._chk_auto_y_cal)
+        row1a.addWidget(self._chk_auto_y_cal)
 
-        row1.addSpacing(6)
-        for label, count in [("35mm 6컷", 6), ("35mm 4컷", 4), ("하프 12컷", 12)]:
-            btn = QPushButton(label)
-            btn.clicked.connect(lambda _=False, c=count: self._apply_preset(c, reset_offset=False))
-            row1.addWidget(btn)
+        self._chk_prepend_lead = QCheckBox("선단 보강")
+        self._chk_prepend_lead.setChecked(False)
+        self._chk_prepend_lead.setToolTip(
+            "선택 시 97 DPI 통스트립 프리뷰 직후 필름 선단(hw_y=0)을 추가 스캔해 "
+            "누락된 앞쪽 영역(약 1.3~3 mm)을 프리뷰 왼쪽에 자동 병합합니다. (약 15~18초 추가 소요)"
+        )
+        row1a.addWidget(self._chk_prepend_lead)
 
-        row1.addStretch(1)
+        row1a.addStretch(1)
         for z_txt, z_tip, z_w, z_arg in [
             ("-", "스트립 축소", 30, 1.0 / 1.25),
             ("100%", "스트립 확대 초기화 (마우스 휠로도 확대/축소 가능)", 52, None),
@@ -1106,12 +1156,76 @@ class CoolscanMainWindow(QMainWindow):
             btn_z.clicked.connect(lambda _=False, arg=z_arg: self._adjust_strip_zoom(arg))
             if z_arg is None:
                 self._btn_strip_zoom_reset = btn_z
-            row1.addWidget(btn_z)
-        lay.addLayout(row1)
+            row1a.addWidget(btn_z)
+        lay.addLayout(row1a)
 
-        # Action row 2: Pitch, Start Offset, Add/Remove, Fine & Batch Nudge
+        # Action row 1b: Presets, Panorama Mode, Cut Add/Del & Nudge
+        row1b = QHBoxLayout()
+        row1b.setSpacing(4)
+        self._preset_btns: list[QPushButton] = []
+        for label, count in [("35mm 6컷", 6), ("35mm 4컷", 4), ("하프 12컷", 12)]:
+            btn = QPushButton(label)
+            btn.setStyleSheet("padding: 4px 6px;")
+            btn.clicked.connect(lambda _=False, c=count: self._apply_preset(c, reset_offset=False))
+            row1b.addWidget(btn)
+            self._preset_btns.append(btn)
+
+        self._btn_preset_xpan = QPushButton("XPan (65mm)")
+        self._btn_preset_xpan.setStyleSheet("padding: 4px 6px;")
+        self._btn_preset_xpan.setToolTip("파노라마 모드를 켜고 24×65mm XPan 프레임 프리셋을 배치합니다.")
+        self._btn_preset_xpan.clicked.connect(self._apply_xpan_preset)
+        row1b.addWidget(self._btn_preset_xpan)
+
+        self._chk_panorama_mode = QCheckBox("파노라마 모드")
+        self._chk_panorama_mode.setChecked(False)
+        self._chk_panorama_mode.setToolTip(
+            "해제 시 일반 35mm 단일 패스 최대 길이(37.84mm)로 제한합니다. "
+            "선택 시 XPan 65mm 및 최대 ~100mm 파노라마를 멀티타일 자동 분할·무이음새 병합 스캔합니다."
+        )
+        self._chk_panorama_mode.toggled.connect(self._on_panorama_mode_toggled)
+        row1b.addWidget(self._chk_panorama_mode)
+
+        row1b.addStretch(1)
+        self._btn_add_cut = QPushButton("컷 추가")
+        self._btn_add_cut.setStyleSheet("padding: 4px 6px;")
+        self._btn_add_cut.setToolTip("새 프레임 컷을 추가합니다.")
+        self._btn_add_cut.clicked.connect(self._on_add_frame_clicked)
+        row1b.addWidget(self._btn_add_cut)
+
+        self._btn_del_cut = QPushButton("컷 삭제")
+        self._btn_del_cut.setStyleSheet("padding: 4px 6px;")
+        self._btn_del_cut.setToolTip("선택한 프레임 컷을 삭제합니다 (Del).")
+        self._btn_del_cut.clicked.connect(self._on_del_frame_clicked)
+        row1b.addWidget(self._btn_del_cut)
+
+        self._btn_nudge_l = QPushButton("◀ -0.5")
+        self._btn_nudge_l.setStyleSheet("padding: 4px 5px;")
+        self._btn_nudge_l.setToolTip("선택 컷을 왼쪽으로 0.5mm 이동 (키보드 ← / Shift+←)")
+        self._btn_nudge_l.clicked.connect(lambda: self._nudge_selected(-0.5))
+        row1b.addWidget(self._btn_nudge_l)
+
+        self._btn_nudge_r = QPushButton("+0.5 ▶")
+        self._btn_nudge_r.setStyleSheet("padding: 4px 5px;")
+        self._btn_nudge_r.setToolTip("선택 컷을 오른쪽으로 0.5mm 이동 (키보드 → / Shift+→)")
+        self._btn_nudge_r.clicked.connect(lambda: self._nudge_selected(0.5))
+        row1b.addWidget(self._btn_nudge_r)
+
+        self._btn_all_l = QPushButton("전체 ◀")
+        self._btn_all_l.setStyleSheet("padding: 4px 5px;")
+        self._btn_all_l.setToolTip("모든 프레임을 함께 왼쪽으로 0.5mm 이동")
+        self._btn_all_l.clicked.connect(lambda: self._nudge_all(-0.5))
+        row1b.addWidget(self._btn_all_l)
+
+        self._btn_all_r = QPushButton("전체 ▶")
+        self._btn_all_r.setStyleSheet("padding: 4px 5px;")
+        self._btn_all_r.setToolTip("모든 프레임을 함께 오른쪽으로 0.5mm 이동")
+        self._btn_all_r.clicked.connect(lambda: self._nudge_all(0.5))
+        row1b.addWidget(self._btn_all_r)
+        lay.addLayout(row1b)
+
+        # Action row 2: Start Offset, Pitch, Frame Length, Y-Offset & Relayout
         row2 = QHBoxLayout()
-        row2.setSpacing(4)
+        row2.setSpacing(6)
         row2.addWidget(QLabel("시작(mm):"))
         self._spin_offset = QDoubleSpinBox()
         self._spin_offset.setRange(0.0, 50.0)
@@ -1128,6 +1242,7 @@ class CoolscanMainWindow(QMainWindow):
 
         row2.addWidget(QLabel("길이(mm):"))
         self._spin_flen = QDoubleSpinBox()
+        self._spin_flen.setKeyboardTracking(False)
         self._spin_flen.setRange(14.0, 50.0)
         self._spin_flen.setDecimals(2)
         self._spin_flen.setSingleStep(0.5)
@@ -1149,41 +1264,10 @@ class CoolscanMainWindow(QMainWindow):
         self._spin_y_offset.valueChanged.connect(self._on_y_offset_changed)
         row2.addWidget(self._spin_y_offset)
 
-        btn_relayout = QPushButton("재배치")
-        btn_relayout.clicked.connect(self._on_relayout_clicked)
-        row2.addWidget(btn_relayout)
-
-        btn_add_cut = QPushButton("컷 추가")
-        btn_add_cut.setMinimumWidth(68)
-        btn_add_cut.setToolTip("새 프레임 컷을 추가합니다.")
-        btn_add_cut.clicked.connect(self._on_add_frame_clicked)
-        row2.addWidget(btn_add_cut)
-
-        btn_del_cut = QPushButton("컷 삭제")
-        btn_del_cut.setMinimumWidth(68)
-        btn_del_cut.setToolTip("선택한 프레임 컷을 삭제합니다 (Del).")
-        btn_del_cut.clicked.connect(self._on_del_frame_clicked)
-        row2.addWidget(btn_del_cut)
-
-        btn_nudge_l = QPushButton("◀ -0.5")
-        btn_nudge_l.setToolTip("선택 컷을 왼쪽으로 0.5mm 이동 (키보드 ← / Shift+←)")
-        btn_nudge_l.clicked.connect(lambda: self._nudge_selected(-0.5))
-        row2.addWidget(btn_nudge_l)
-
-        btn_nudge_r = QPushButton("+0.5 ▶")
-        btn_nudge_r.setToolTip("선택 컷을 오른쪽으로 0.5mm 이동 (키보드 → / Shift+→)")
-        btn_nudge_r.clicked.connect(lambda: self._nudge_selected(0.5))
-        row2.addWidget(btn_nudge_r)
-
-        btn_all_l = QPushButton("전체 ◀")
-        btn_all_l.setToolTip("모든 프레임을 함께 왼쪽으로 0.5mm 이동")
-        btn_all_l.clicked.connect(lambda: self._nudge_all(-0.5))
-        row2.addWidget(btn_all_l)
-
-        btn_all_r = QPushButton("전체 ▶")
-        btn_all_r.setToolTip("모든 프레임을 함께 오른쪽으로 0.5mm 이동")
-        btn_all_r.clicked.connect(lambda: self._nudge_all(0.5))
-        row2.addWidget(btn_all_r)
+        self._btn_relayout = QPushButton("재배치")
+        self._btn_relayout.setStyleSheet("padding: 4px 10px;")
+        self._btn_relayout.clicked.connect(self._on_relayout_clicked)
+        row2.addWidget(self._btn_relayout)
 
         row2.addStretch(1)
         lay.addLayout(row2)
@@ -1194,7 +1278,7 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_canvas.framesChanged.connect(self._refresh_frame_list)
         self._strip_canvas.deleteRequested.connect(self._on_del_frame_clicked)
         self._strip_canvas.zoomChanged.connect(self._on_strip_zoom_changed)
-        self._strip_canvas.maxLengthExceeded.connect(self._on_max_frame_length_exceeded)
+        self._strip_canvas.maxLengthExceeded.connect(self._on_drag_length_exceeded)
 
         self._strip_scroll = QScrollArea()
         self._strip_scroll.setWidgetResizable(True)
@@ -1210,6 +1294,7 @@ class CoolscanMainWindow(QMainWindow):
         self._frame_list = QListWidget()
         self._frame_list.setMaximumHeight(160)
         self._frame_list.itemClicked.connect(self._on_list_item_clicked)
+        self._frame_list.currentRowChanged.connect(self._on_list_row_changed)
         self._frame_list.itemChanged.connect(self._on_list_item_changed)
         b_lay.addWidget(self._frame_list)
         lay.addWidget(bottom_box, stretch=1)
@@ -1226,14 +1311,14 @@ class CoolscanMainWindow(QMainWindow):
         top_bar = QHBoxLayout()
         top_bar.addWidget(QLabel("프레임:"))
         self._combo_dev_frame = QComboBox()
-        self._combo_dev_frame.setMinimumWidth(130)
+        self._combo_dev_frame.setMinimumWidth(95)
         self._combo_dev_frame.currentIndexChanged.connect(self._on_dev_frame_changed)
         top_bar.addWidget(self._combo_dev_frame)
 
-        top_bar.addSpacing(6)
+        top_bar.addSpacing(4)
         top_bar.addWidget(QLabel("채널:"))
         self._combo_view_mode = QComboBox()
-        self._combo_view_mode.setMinimumWidth(150)
+        self._combo_view_mode.setMinimumWidth(115)
         self._combo_view_mode.addItems(["결과 (반전 + IR 보정)", "원본 네거티브", "IR 먼지 마스크"])
         self._combo_view_mode.currentIndexChanged.connect(lambda _: self._update_develop_preview())
         top_bar.addWidget(self._combo_view_mode)
@@ -1246,16 +1331,14 @@ class CoolscanMainWindow(QMainWindow):
 
         self._btn_compare_orig = QPushButton("원본 비교")
         self._btn_compare_orig.setCheckable(True)
-        self._btn_compare_orig.setToolTip("누르고 있는 동안 기본 현상 상태(보정 OFF)를 비교합니다.")
+        self._btn_compare_orig.setToolTip("토글 시 기본 현상 상태(보정 OFF)와 비교합니다.")
         self._btn_compare_orig.toggled.connect(lambda _: self._update_develop_preview())
         top_bar.addWidget(self._btn_compare_orig)
 
-        self._lbl_dev_meta = QLabel("스캔된 프레임이 없습니다.")
-        self._lbl_dev_meta.setStyleSheet("color: #94a3b8; margin-left: 6px;")
-        top_bar.addWidget(self._lbl_dev_meta, stretch=1)
+        top_bar.addStretch(1)
 
         self._lbl_dev_cursor = QLabel("좌표: -")
-        self._lbl_dev_cursor.setMinimumWidth(160)
+        self._lbl_dev_cursor.setMinimumWidth(105)
         self._lbl_dev_cursor.setAlignment(Qt.AlignCenter)
         self._lbl_dev_cursor.setStyleSheet(
             "color: #38bdf8; font-family: Consolas, monospace; padding: 2px 8px; "
@@ -1263,6 +1346,11 @@ class CoolscanMainWindow(QMainWindow):
         )
         top_bar.addWidget(self._lbl_dev_cursor)
         left_col.addLayout(top_bar)
+
+        self._lbl_dev_meta = QLabel("스캔된 프레임이 없습니다.")
+        self._lbl_dev_meta.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._lbl_dev_meta.setStyleSheet("color: #94a3b8; padding: 1px 4px;")
+        left_col.addWidget(self._lbl_dev_meta)
 
         self._preview_scroll = QScrollArea()
         self._preview_scroll.setWidgetResizable(True)
@@ -1279,7 +1367,7 @@ class CoolscanMainWindow(QMainWindow):
 
         # Right side: Develop Sliders (scrollable so Histogram stays unclipped)
         dev_box = QGroupBox("필름 현상 && IR 먼지 보정")
-        dev_box.setFixedWidth(308)
+        dev_box.setFixedWidth(275)
         box_lay = QVBoxLayout(dev_box)
         box_lay.setContentsMargins(4, 6, 4, 6)
 
@@ -1389,9 +1477,9 @@ class CoolscanMainWindow(QMainWindow):
 
     def _build_right_panel(self) -> QWidget:
         panel = QWidget()
-        panel.setMinimumWidth(300)
+        panel.setMinimumWidth(268)
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(6, 0, 0, 0)
+        lay.setContentsMargins(6, 0, 6, 0)
         lay.setSpacing(8)
 
         # Scan Options
@@ -1432,7 +1520,7 @@ class CoolscanMainWindow(QMainWindow):
         self._combo_multisampling.currentIndexChanged.connect(self._on_multisampling_changed)
         f_scan.addRow("멀티샘플링:", self._combo_multisampling)
 
-        self._chk_ir_scan = QCheckBox("IR 적외선 동시 스캔 (컬러 전용 · 흑백 해제)")
+        self._chk_ir_scan = QCheckBox("IR 적외선 동시 스캔 (컬러 전용)")
         self._chk_ir_scan.setToolTip("일반 은염 흑백(B&W) 필름은 적외선을 차단하므로 흑백 스캔 시에는 체크 해제를 권장합니다.")
         self._chk_ir_scan.setChecked(True)
         f_scan.addRow(self._chk_ir_scan)
@@ -1494,7 +1582,7 @@ class CoolscanMainWindow(QMainWindow):
         self._chk_prevent_overwrite.setChecked(True)
         v_out.addWidget(self._chk_prevent_overwrite)
 
-        self._chk_dump_raw_ir = QCheckBox("진단용 Raw RGB+IR 덤프 저장 (raw_ir_dump 폴더)")
+        self._chk_dump_raw_ir = QCheckBox("진단용 Raw RGB+IR 덤프 저장")
         self._chk_dump_raw_ir.setChecked(False)
         self._chk_dump_raw_ir.setToolTip(
             "체크 시 현상 전 16-bit Raw RGB/IR TIFF, 현재 IR 마스크 PNG, 메타데이터 JSON을 "
@@ -1542,6 +1630,8 @@ class CoolscanMainWindow(QMainWindow):
         v_run.addWidget(self._progress)
 
         self._lbl_progress = QLabel("대기 중")
+        self._lbl_progress.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._lbl_progress.setWordWrap(False)
         self._lbl_progress.setStyleSheet("color: #93c5fd;")
         v_run.addWidget(self._lbl_progress)
         lay.addWidget(g_run)
@@ -1551,11 +1641,20 @@ class CoolscanMainWindow(QMainWindow):
         v_log = QVBoxLayout(g_log)
         self._log_box = QPlainTextEdit()
         self._log_box.setReadOnly(True)
+        self._log_box.setMinimumHeight(90)
         self._log_box.setFont(QFont("Consolas", 9))
         v_log.addWidget(self._log_box)
         lay.addWidget(g_log, stretch=1)
 
-        return panel
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setMinimumWidth(290)
+        scroll.setMinimumHeight(200)
+        scroll.setWidget(panel)
+        return scroll
 
     # --- Helpers & Logging ---
 
@@ -1574,12 +1673,29 @@ class CoolscanMainWindow(QMainWindow):
             self._btn_diag,
             self._btn_eject,
             self._btn_scan_strip,
+            self._btn_auto_align,
             self._chk_auto_y_cal,
+            self._chk_prepend_lead,
+            self._spin_offset,
+            self._spin_pitch,
+            self._spin_flen,
             self._spin_y_offset,
+            self._btn_relayout,
+            self._btn_add_cut,
+            self._btn_del_cut,
+            self._btn_nudge_l,
+            self._btn_nudge_r,
+            self._btn_all_l,
+            self._btn_all_r,
             self._btn_preview_single,
             self._btn_scan_single,
             self._btn_scan_batch,
             self._chk_sim,
+            self._chk_panorama_mode,
+            self._btn_preset_xpan,
+            self._strip_canvas,
+            self._frame_list,
+            *self._preset_btns,
         ):
             w.setEnabled(not busy)
         self._btn_cancel.setEnabled(busy)
@@ -1622,6 +1738,44 @@ class CoolscanMainWindow(QMainWindow):
             getattr(self._active_scanner(), "max_single_pass_mm", CoolscanScanner.MAX_SINGLE_PASS_MM)
         )
 
+    def _max_panorama_mm(self) -> float:
+        return float(
+            getattr(self._active_scanner(), "max_panorama_mm", CoolscanScanner.MAX_PANORAMA_MM)
+        )
+
+    def _is_panorama_mode_enabled(self) -> bool:
+        return bool(hasattr(self, "_chk_panorama_mode") and self._chk_panorama_mode.isChecked())
+
+    def _active_max_frame_length_mm(self) -> float:
+        if self._is_panorama_mode_enabled():
+            return round(min(self._max_panorama_mm(), self._strip_len_mm), 2)
+        return self._max_single_pass_mm()
+
+    def _sync_panorama_limits(self) -> None:
+        single_max = self._max_single_pass_mm()
+        pano_max = self._max_panorama_mm()
+        pano_on = self._is_panorama_mode_enabled()
+        if hasattr(self, "_strip_canvas"):
+            self._strip_canvas.set_max_length_mm(single_max)
+            self._strip_canvas.set_panorama_mode(pano_on, max_panorama_mm=pano_max)
+        if hasattr(self, "_spin_flen"):
+            self._spin_flen.blockSignals(True)
+            if pano_on:
+                self._spin_flen.setRange(14.0, max(105.0, pano_max + 5.0))
+                self._spin_flen.setToolTip(
+                    f"파노라마 프레임 가로 길이 (단일 패스 {single_max:.2f} mm 초과 시 자동 멀티타일 병합 · 최대 {pano_max:.2f} mm)"
+                )
+            else:
+                self._spin_flen.setRange(14.0, 50.0)
+                self._spin_flen.setToolTip(
+                    f"프레임 가로 길이 (단일 패스 최대 {single_max:.2f} mm · 초과 지정은 '파노라마 모드' 체크)"
+                )
+            self._spin_flen.blockSignals(False)
+        if hasattr(self, "_spin_pitch"):
+            self._spin_pitch.blockSignals(True)
+            self._spin_pitch.setRange(15.0, 110.0 if pano_on else 45.0)
+            self._spin_pitch.blockSignals(False)
+
     def _start_worker(self, action: str, frames: Optional[list[FrameBox]] = None, cfg: Optional[dict] = None) -> None:
         if self._close_pending:
             return
@@ -1636,6 +1790,9 @@ class CoolscanMainWindow(QMainWindow):
         else:
             self._current_batch_start_num = int(self._spin_start_num.value())
             self._session_scan_success_count = 0
+            self._batch_scanned_indices = []
+        if frames is not None:
+            frames = [replace(f) for f in frames]
         self._task_start_t = time.monotonic()
         self._set_busy(True)
         self._progress.setValue(0)
@@ -1706,7 +1863,8 @@ class CoolscanMainWindow(QMainWindow):
         self._pending_auto_preview = False
         self._connected_product = ""
         self._connected_adapter = "SA-21"
-        self._strip_canvas.set_max_length_mm(self._max_single_pass_mm())
+        self._clear_film_session_state()
+        self._sync_panorama_limits()
         self._sync_y_offset_ui_for_scanner()
         self._update_multisampling_ui()
         if was_polling and self._enable_film_watch:
@@ -1733,7 +1891,8 @@ class CoolscanMainWindow(QMainWindow):
         self._connected_product = ""
         self._connected_adapter = "SA-21"
         self._active_scanner().clear_exposure_cache()
-        self._strip_canvas.set_max_length_mm(self._max_single_pass_mm())
+        self._clear_film_session_state()
+        self._sync_panorama_limits()
         self._sync_y_offset_ui_for_scanner()
         self._update_multisampling_ui()
         if checked:
@@ -1798,6 +1957,7 @@ class CoolscanMainWindow(QMainWindow):
         self._ir_analysis_cache.clear()
         self._frame_params.clear()
         self._last_dev_pixmap = None
+        self._preview_scroll.setWidgetResizable(True)
         self._preview_label.set_source_size(0, 0)
         self._preview_label.setPixmap(QPixmap())
         self._preview_label.setText("Tab 1에서 프레임을 선택하고 '선택 프레임 스캔' 또는 '일괄 스캔'을 실행하세요.")
@@ -1880,7 +2040,7 @@ class CoolscanMainWindow(QMainWindow):
         self._connected_product = snap.identity.product or snap.usb.product_code or snap.usb.model_name
         self._connected_adapter = snap.adapter.model or "SA-21"
         self._strip_height_mm = round(float(getattr(self._active_scanner(), "max_x_mm", 25.06)), 2)
-        self._strip_canvas.set_max_length_mm(self._max_single_pass_mm())
+        self._sync_panorama_limits()
         tur_txt = "필름 준비됨" if snap.ready_sense.is_ok else snap.ready_sense.summary_ko()
         self._update_status_badge(self._connected_product, self._connected_adapter, snap.ready_sense)
         self._sync_y_offset_ui_for_scanner()
@@ -1895,6 +2055,12 @@ class CoolscanMainWindow(QMainWindow):
     # --- Strip Framing Controls ---
 
     def _apply_preset(self, count: int, reset_offset: bool = False) -> None:
+        if hasattr(self, "_chk_panorama_mode") and self._chk_panorama_mode.isChecked():
+            self._chk_panorama_mode.blockSignals(True)
+            self._chk_panorama_mode.setChecked(False)
+            self._chk_panorama_mode.blockSignals(False)
+        self._sync_panorama_limits()
+
         if reset_offset:
             start = 2.5 if count <= 6 else 2.0
             self._spin_offset.setValue(start)
@@ -1919,10 +2085,80 @@ class CoolscanMainWindow(QMainWindow):
             boxes.append(FrameBox(index=i + 1, y_mm=y0, length_mm=flen, x_mm=0.0, height_mm=full_h, enabled=True))
         self._strip_canvas.set_frames(boxes, select_idx=0 if boxes else -1)
 
+    def _on_panorama_mode_toggled(self, checked: bool) -> None:
+        prev_pitch = float(self._spin_pitch.value())
+        self._sync_panorama_limits()
+        if not checked:
+            single_max = self._max_single_pass_mm()
+            if self._spin_flen.value() > single_max:
+                self._spin_flen.blockSignals(True)
+                self._spin_flen.setValue(single_max)
+                self._spin_flen.blockSignals(False)
+            if prev_pitch > 45.0:
+                self._spin_pitch.blockSignals(True)
+                self._spin_pitch.setValue(38.0)
+                self._spin_pitch.blockSignals(False)
+            changed = False
+            for f in self._strip_canvas.frames:
+                if f.length_mm > single_max + 1e-6:
+                    f.length_mm = single_max
+                    changed = True
+            if changed:
+                self._strip_canvas.update()
+                self._refresh_frame_list()
+            self._log(f"[파노라마 모드 해제] 일반 35mm 단일 패스 제한({single_max:.2f} mm)이 복원되었습니다.")
+        else:
+            pano_max = self._max_panorama_mm()
+            self._log(
+                f"[파노라마 모드 활성] XPan 65mm 및 최대 {pano_max:.2f} mm 멀티타일 무이음새 스캔이 허용됩니다."
+            )
+
+    def _apply_xpan_preset(self) -> None:
+        if self._strip_len_mm < 65.0:
+            QMessageBox.information(
+                self,
+                "스트립 길이 부족",
+                f"현재 스트립 길이({self._strip_len_mm:.1f} mm)가 XPan 65 mm 프레임보다 짧습니다.",
+            )
+            return
+        if hasattr(self, "_chk_panorama_mode") and not self._chk_panorama_mode.isChecked():
+            self._chk_panorama_mode.blockSignals(True)
+            self._chk_panorama_mode.setChecked(True)
+            self._chk_panorama_mode.blockSignals(False)
+        self._sync_panorama_limits()
+
+        start = min(self._spin_offset.value(), max(0.0, self._strip_len_mm - 65.0))
+        if abs(start - self._spin_offset.value()) > 1e-3:
+            self._spin_offset.blockSignals(True)
+            self._spin_offset.setValue(round(start, 2))
+            self._spin_offset.blockSignals(False)
+        pitch, flen = 68.0, 65.0
+        self._spin_pitch.blockSignals(True)
+        self._spin_pitch.setValue(pitch)
+        self._spin_pitch.blockSignals(False)
+        self._spin_flen.blockSignals(True)
+        self._spin_flen.setValue(flen)
+        self._spin_flen.blockSignals(False)
+        full_h = round(self._strip_height_mm, 2)
+        boxes: list[FrameBox] = []
+        for i in range(3):
+            y0 = round(start + i * pitch, 2)
+            if y0 + flen > self._strip_len_mm:
+                break
+            boxes.append(FrameBox(index=i + 1, y_mm=y0, length_mm=flen, x_mm=0.0, height_mm=full_h, enabled=True))
+        self._strip_canvas.set_frames(boxes, select_idx=0 if boxes else -1)
+        self._log(f"[XPan 프리셋] 24×65mm 파노라마 {len(boxes)}컷 배치 완료")
+
+    def _on_drag_length_exceeded(self, limit_mm: float) -> None:
+        mode_txt = "파노라마" if self._is_panorama_mode_enabled() else "단일 패스"
+        msg = f"[길이 제한] {mode_txt} 최대 스캔 길이는 {limit_mm:.2f} mm입니다."
+        self._lbl_progress.setText(msg)
+        self._log(msg)
+
     def _on_flen_changed(self, value: float) -> None:
         if self._updating_controls:
             return
-        max_mm = self._max_single_pass_mm()
+        max_mm = self._active_max_frame_length_mm()
         if value > max_mm + 1e-6:
             self._spin_flen.blockSignals(True)
             self._spin_flen.setValue(max_mm)
@@ -1930,18 +2166,26 @@ class CoolscanMainWindow(QMainWindow):
             self._on_max_frame_length_exceeded(max_mm)
 
     def _on_max_frame_length_exceeded(self, limit_mm: float) -> None:
+        if self._is_panorama_mode_enabled():
+            QMessageBox.warning(
+                self,
+                "파노라마 길이 제한",
+                f"파노라마 최대 스캔 길이는 {limit_mm:.2f} mm입니다 (SA-21 6슬롯 범위 내).\n"
+                f"{limit_mm:.2f} mm 이하로 지정해 주세요.",
+            )
+            return
         QMessageBox.warning(
             self,
             "스캔 길이 제한",
-            f"단일 패스 최대 스캔 길이는 {limit_mm:.2f} mm입니다.\n"
-            f"{limit_mm:.2f} mm를 초과하는 영역은 스캔할 수 없어 {limit_mm:.2f} mm까지만 선택할 수 있습니다.",
+            f"일반 35mm 단일 패스 최대 스캔 길이는 {limit_mm:.2f} mm입니다.\n"
+            f"65mm XPan 등 와이드 필름은 상단 '파노라마 모드' 또는 'XPan (65mm)'를 선택해 주세요.",
         )
 
-    def _on_relayout_clicked(self) -> None:
+    def _on_relayout_clicked(self, count_override: Optional[int] = None) -> None:
         start = self._spin_offset.value()
         pitch = self._spin_pitch.value()
-        flen = min(self._spin_flen.value(), self._max_single_pass_mm())
-        count = max(1, len(self._strip_canvas.frames))
+        flen = min(self._spin_flen.value(), self._active_max_frame_length_mm())
+        count = max(1, int(count_override) if count_override is not None else len(self._strip_canvas.frames))
         full_h = round(self._strip_height_mm, 2)
         boxes: list[FrameBox] = []
         for i in range(count):
@@ -1954,12 +2198,13 @@ class CoolscanMainWindow(QMainWindow):
 
     def _on_add_frame_clicked(self) -> None:
         frames = list(self._strip_canvas.frames)
-        flen = min(self._spin_flen.value(), self._max_single_pass_mm())
+        flen = min(self._spin_flen.value(), self._active_max_frame_length_mm())
+        max_y = max(0.0, self._strip_len_mm - flen)
         if frames:
             last = frames[-1]
-            ny = min(self._strip_len_mm - flen, last.y_mm + self._spin_pitch.value())
+            ny = min(max_y, last.y_mm + self._spin_pitch.value())
         else:
-            ny = self._spin_offset.value()
+            ny = min(max_y, self._spin_offset.value())
         frames.append(
             FrameBox(
                 index=len(frames) + 1,
@@ -1975,10 +2220,57 @@ class CoolscanMainWindow(QMainWindow):
     def _on_del_frame_clicked(self) -> None:
         idx = self._strip_canvas.selected_idx
         frames = list(self._strip_canvas.frames)
-        if 0 <= idx < len(frames):
-            frames.pop(idx)
-            next_sel = min(idx, len(frames) - 1)
-            self._strip_canvas.set_frames(frames, select_idx=next_sel)
+        if not (0 <= idx < len(frames)):
+            return
+        removed_num = frames[idx].index
+        frames.pop(idx)
+        next_sel = min(idx, len(frames) - 1)
+
+        def _remap_key(old_num: int) -> Optional[int]:
+            if old_num == removed_num:
+                return None
+            return old_num - 1 if old_num > removed_num else old_num
+
+        self._scanned_frames = {
+            nk: v for k, v in self._scanned_frames.items()
+            if (nk := _remap_key(k)) is not None
+        }
+        self._preview_only_frames = {
+            nk for k in self._preview_only_frames
+            if (nk := _remap_key(k)) is not None
+        }
+        self._frame_scan_gen = {
+            nk: v for k, v in self._frame_scan_gen.items()
+            if (nk := _remap_key(k)) is not None
+        }
+        self._frame_start_nums = {
+            nk: v for k, v in self._frame_start_nums.items()
+            if (nk := _remap_key(k)) is not None
+        }
+        self._frame_params = {
+            nk: v for k, v in self._frame_params.items()
+            if (nk := _remap_key(k)) is not None
+        }
+        self._preview_proxies = {
+            nk: v for k, v in self._preview_proxies.items()
+            if (nk := _remap_key(k)) is not None
+        }
+        new_ir_proxy: OrderedDict = OrderedDict()
+        for (k_idx, s_gen, ft, sens), val in self._ir_proxy_cache.items():
+            nk = _remap_key(k_idx)
+            if nk is not None:
+                new_ir_proxy[(nk, s_gen, ft, sens)] = val
+        self._ir_proxy_cache = new_ir_proxy
+
+        new_ir_ana: OrderedDict = OrderedDict()
+        for (k_idx, s_gen, ft), val in self._ir_analysis_cache.items():
+            nk = _remap_key(k_idx)
+            if nk is not None:
+                new_ir_ana[(nk, s_gen, ft)] = val
+        self._ir_analysis_cache = new_ir_ana
+
+        self._strip_canvas.set_frames(frames, select_idx=next_sel)
+        self._refresh_dev_frame_combo()
 
     def _nudge_selected(self, delta_mm: float) -> None:
         idx = self._strip_canvas.selected_idx
@@ -2026,16 +2318,18 @@ class CoolscanMainWindow(QMainWindow):
         count = max(1, len(self._strip_canvas.frames))
         flen = float(self._spin_flen.value())
         base_pitch = float(self._spin_pitch.value())
-        pitch_candidates = [round(base_pitch + dp, 2) for dp in np.arange(-1.0, 1.01, 0.25) if 15.0 <= base_pitch + dp <= 45.0]
+        max_pitch_lim = float(self._spin_pitch.maximum())
+        pitch_candidates = [round(base_pitch + dp, 2) for dp in np.arange(-1.0, 1.01, 0.25) if 15.0 <= base_pitch + dp <= max_pitch_lim]
         if not pitch_candidates:
             pitch_candidates = [base_pitch]
 
         best_score = -1e9
         best_start = float(self._spin_offset.value())
         best_pitch = base_pitch
+        max_start_search = min(max(12.0, base_pitch), max(0.0, self._strip_len_mm - flen))
 
         for pitch in pitch_candidates:
-            for start in np.arange(0.0, 12.01, 0.25):
+            for start in np.arange(0.0, max_start_search + 0.01, 0.25):
                 in_vals: list[float] = []
                 gap_vals: list[float] = []
                 for i in range(count):
@@ -2059,6 +2353,10 @@ class CoolscanMainWindow(QMainWindow):
                     best_start = float(start)
                     best_pitch = float(pitch)
 
+        if best_score <= -1e8:
+            self._log("[자동 위치 맞춤] 유효한 프레임 경계를 찾지 못했습니다. 피치/길이를 확인해 주세요.")
+            return
+
         self._spin_offset.setValue(round(best_start, 2))
         self._spin_pitch.setValue(round(best_pitch, 2))
         self._on_relayout_clicked()
@@ -2072,6 +2370,10 @@ class CoolscanMainWindow(QMainWindow):
         row = self._frame_list.row(item)
         self._strip_canvas.select_frame(row)
 
+    def _on_list_row_changed(self, row: int) -> None:
+        if 0 <= row < len(self._strip_canvas.frames) and row != self._strip_canvas.selected_idx:
+            self._strip_canvas.select_frame(row)
+
     def _on_list_item_changed(self, item: QListWidgetItem) -> None:
         row = self._frame_list.row(item)
         if 0 <= row < len(self._strip_canvas.frames):
@@ -2082,6 +2384,7 @@ class CoolscanMainWindow(QMainWindow):
         self._frame_list.blockSignals(True)
         cur = self._strip_canvas.selected_idx
         self._frame_list.clear()
+        single_max = self._max_single_pass_mm()
         for box in self._strip_canvas.frames:
             if box.index in self._preview_only_frames:
                 status = "프리뷰"
@@ -2089,9 +2392,13 @@ class CoolscanMainWindow(QMainWindow):
                 status = "스캔됨"
             else:
                 status = "미스캔"
+            pano_suffix = ""
+            if box.length_mm > single_max + 1e-6:
+                n_tiles = estimate_panorama_tile_count(box.length_mm, single_max)
+                pano_suffix = f" · 파노라마 {n_tiles}타일"
             txt = (
                 f"{box.label()}  |  위치 {box.y_mm:.1f} ~ {box.end_mm():.1f} mm  "
-                f"({box.length_mm:.1f} x {box.height_mm:.1f} mm)  [{status}]"
+                f"({box.length_mm:.1f} x {box.height_mm:.1f} mm{pano_suffix})  [{status}]"
             )
             item = QListWidgetItem(txt)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
@@ -2150,25 +2457,37 @@ class CoolscanMainWindow(QMainWindow):
 
     def _on_scan_strip_clicked(self) -> None:
         auto_cal = self._chk_auto_y_cal.isChecked() if hasattr(self, "_chk_auto_y_cal") else False
-        if auto_cal:
+        prepend_lead = self._chk_prepend_lead.isChecked() if hasattr(self, "_chk_prepend_lead") else False
+        if auto_cal and prepend_lead:
+            self._log("통스트립 전체 프리뷰 + 선단 보강 + 자동 Y보정 시작 (100 DPI)...")
+        elif auto_cal:
             self._log("통스트립 전체 프리뷰 + 자동 Y보정 프로브 시작 (100 DPI)...")
+        elif prepend_lead:
+            self._log("통스트립 전체 프리뷰 + 선단 보강 스캔 시작 (100 DPI)...")
         else:
             self._log("통스트립 전체 프리뷰 스캔 시작 (100 DPI)...")
+        full_strip_len = float(
+            getattr(self._active_scanner(), "strip_length_mm", 232.0)
+        )
         self._start_worker(
             "strip_overview",
             cfg={
                 "overview_dpi": 100,
-                "strip_length_mm": self._strip_len_mm,
+                "strip_length_mm": full_strip_len,
                 "strip_height_mm": self._strip_height_mm,
                 "auto_y_calibrate": auto_cal,
+                "prepend_lead": prepend_lead,
             },
         )
 
     def _on_strip_ready(self, res: ScanResult) -> None:
         self._raw_strip_result = res
+        lead_mm = float(getattr(res, "lead_prepended_mm", 0.0) or 0.0)
+        if lead_mm > 0.0:
+            self._log(f"[선단 보강] 프리뷰 앞쪽 +{lead_mm:.1f} mm 자동 병합 완료")
         self._strip_len_mm = max(30.0, float(res.h_mm))
         self._strip_height_mm = round(float(getattr(self._active_scanner(), "max_x_mm", 25.06)), 2)
-        max_len_mm = self._max_single_pass_mm()
+        max_len_mm = self._active_max_frame_length_mm()
         clamped: list[FrameBox] = []
         changed = False
         for f in self._strip_canvas.frames:
@@ -2176,7 +2495,13 @@ class CoolscanMainWindow(QMainWindow):
                 changed = True
                 continue
             new_len = min(f.length_mm, max_len_mm, round(self._strip_len_mm - f.y_mm, 2))
-            if abs(new_len - f.length_mm) > 1e-3 or abs(f.height_mm - self._strip_height_mm) > 1e-3 or f.x_mm != 0.0:
+            new_x = round(min(max(0.0, f.x_mm), max(0.0, self._strip_height_mm - 10.0)), 2)
+            new_h = round(min(max(10.0, f.height_mm), self._strip_height_mm - new_x), 2)
+            if (
+                abs(new_len - f.length_mm) > 1e-3
+                or abs(new_x - f.x_mm) > 1e-3
+                or abs(new_h - f.height_mm) > 1e-3
+            ):
                 changed = True
             if new_len >= 12.0:
                 clamped.append(
@@ -2184,13 +2509,16 @@ class CoolscanMainWindow(QMainWindow):
                         index=len(clamped) + 1,
                         y_mm=f.y_mm,
                         length_mm=new_len,
-                        x_mm=0.0,
-                        height_mm=self._strip_height_mm,
+                        x_mm=new_x,
+                        height_mm=new_h,
                         enabled=f.enabled,
                     )
                 )
-        if changed and clamped:
-            self._strip_canvas.set_frames(clamped, select_idx=min(self._strip_canvas.selected_idx, len(clamped) - 1))
+            else:
+                changed = True
+        if changed:
+            sel = min(self._strip_canvas.selected_idx, len(clamped) - 1) if clamped else -1
+            self._strip_canvas.set_frames(clamped, select_idx=sel)
         self._render_strip_overview()
 
     def _on_toggle_strip_view(self) -> None:
@@ -2228,12 +2556,14 @@ class CoolscanMainWindow(QMainWindow):
         }
 
     def _validate_frame_lengths(self, targets: list[FrameBox]) -> bool:
-        max_mm = self._max_single_pass_mm()
+        max_mm = self._active_max_frame_length_mm()
         exceeded = False
         for box in targets:
             if box.length_mm > max_mm + 1e-6:
                 box.length_mm = max_mm
                 exceeded = True
+            if box.y_mm + box.length_mm > self._strip_len_mm + 0.5:
+                box.y_mm = round(max(0.0, self._strip_len_mm - box.length_mm), 2)
         if exceeded:
             self._strip_canvas.update()
             self._refresh_frame_list()
@@ -2282,7 +2612,7 @@ class CoolscanMainWindow(QMainWindow):
             self._log("스캔 중단 요청 중...")
             self._worker.cancel()
 
-    def _on_frame_previewed(self, frame_index: int, res: ScanResult) -> None:
+    def _on_frame_previewed(self, frame_index: int, res: ScanResult, req_length_mm: float = 0.0) -> None:
         self._scanned_frames[frame_index] = res
         self._preview_only_frames.add(frame_index)
         self._frame_scan_gen[frame_index] = self._frame_scan_gen.get(frame_index, 0) + 1
@@ -2294,10 +2624,16 @@ class CoolscanMainWindow(QMainWindow):
         if frame_index not in self._frame_params:
             self._frame_params[frame_index] = replace(self._default_params)
 
+        tol = 2.5 if getattr(res, "tile_count", 1) > 1 else 0.5
+        if req_length_mm > 0.0 and float(res.h_mm) < float(req_length_mm) - tol:
+            self._log(
+                f"[주의] F{frame_index} 프리뷰 끝 {req_length_mm - res.h_mm:.1f} mm가 스캐너 이송 한계를 초과해 절단되었습니다."
+            )
+
         self._refresh_dev_frame_combo(select_frame_index=frame_index)
         self._refresh_frame_list()
 
-    def _on_frame_scanned(self, frame_index: int, res: ScanResult) -> None:
+    def _on_frame_scanned(self, frame_index: int, res: ScanResult, req_length_mm: float = 0.0) -> None:
         self._preview_only_frames.discard(frame_index)
         self._scanned_frames[frame_index] = res
         self._frame_scan_gen[frame_index] = self._frame_scan_gen.get(frame_index, 0) + 1
@@ -2310,17 +2646,34 @@ class CoolscanMainWindow(QMainWindow):
             self._frame_params[frame_index] = replace(self._default_params)
         self._frame_start_nums[frame_index] = self._current_batch_start_num
         self._session_scan_success_count += 1
+        self._batch_scanned_indices.append(frame_index)
 
-        self._refresh_dev_frame_combo(select_frame_index=frame_index)
+        if not (self._last_task_is_batch and self._tabs.currentIndex() == 0):
+            self._refresh_dev_frame_combo(select_frame_index=frame_index)
         self._refresh_frame_list()
 
         if res.focus_pos is not None:
             self._log(f"F{frame_index} 오토포커스 위치: {res.focus_pos}")
+        tol = 2.5 if getattr(res, "tile_count", 1) > 1 else 0.5
+        if req_length_mm > 0.0 and float(res.h_mm) < float(req_length_mm) - tol:
+            self._log(
+                f"[주의] F{frame_index} 끝 {req_length_mm - res.h_mm:.1f} mm가 스캐너 이송 한계를 초과해 물리적으로 절단되었습니다."
+            )
+        if getattr(res, "tile_count", 1) > 1:
+            self._log(
+                f"F{frame_index} 파노라마 병합 완료: {res.tile_count}타일 · 최종 {res.height_px}x{res.width_px} px"
+            )
+            seams = (getattr(res, "stitch_info", None) or {}).get("seams") or []
+            if any(bool(s.get("fallback")) for s in seams):
+                self._log(
+                    f"[주의] F{frame_index} 파노라마 이음매 정합 신뢰도가 낮아 기계적 폴백 위치가 적용되었습니다."
+                )
 
-        if self._chk_auto_save.isChecked():
+        if self._chk_auto_save.isChecked() and not self._close_pending:
             if not self._export_worker.isRunning():
                 self._export_worker.start()
             params = replace(self._frame_params.get(frame_index, self._default_params))
+            self._pending_export_count += 1
             self._export_worker.enqueue({
                 "frame_index": frame_index,
                 "res": res,
@@ -2333,12 +2686,15 @@ class CoolscanMainWindow(QMainWindow):
                 "jpeg_quality": int(self._spin_jpg_quality.value()),
                 "dump_raw_ir": self._chk_dump_raw_ir.isChecked(),
             })
-            self._log(f"F{frame_index} 백그라운드 현상·저장 대기열에 추가됨")
+            self._log(f"F{frame_index} 백그라운드 현상·저장 대기열에 추가됨 (대기 {self._pending_export_count}건)")
 
     def _on_frame_exported(self, frame_index: int, saved: list) -> None:
-        self._log(f"F{frame_index} 저장 완료: {', '.join(saved)}")
+        self._pending_export_count = max(0, self._pending_export_count - 1)
+        rem_txt = f" · 남은 저장 대기 {self._pending_export_count}건" if self._pending_export_count > 0 else ""
+        self._log(f"F{frame_index} 저장 완료: {', '.join(saved)}{rem_txt}")
 
     def _on_frame_export_failed(self, frame_index: int, err: str) -> None:
+        self._pending_export_count = max(0, self._pending_export_count - 1)
         err_txt = f"F{frame_index} 자동 저장 실패: {err}"
         self._log(err_txt)
         QMessageBox.warning(self, "자동 저장 오류", err_txt)
@@ -2351,12 +2707,14 @@ class CoolscanMainWindow(QMainWindow):
                 eta = elapsed * (100 - pct) / max(1, pct)
                 msg = f"{msg} | 경과 {_format_duration(elapsed)} · 남음 약 {_format_duration(eta)}"
         self._lbl_progress.setText(msg)
+        self._lbl_progress.setToolTip(msg)
 
     def _on_worker_finished(self, action: str, ok: bool, msg: str, error: object) -> None:
         was_batch = self._last_task_is_batch
         self._last_task_is_batch = False
         self._set_busy(False)
         self._lbl_progress.setText(msg)
+        self._lbl_progress.setToolTip(msg)
         self._log(msg)
 
         if action == "scan_frames":
@@ -2364,9 +2722,12 @@ class CoolscanMainWindow(QMainWindow):
                 self._session_scan_success_count,
                 getattr(self._worker, "scanned_success_count", 0),
             )
+            scanned_indices = list(self._batch_scanned_indices)
             self._session_scan_success_count = 0
-            if success_count > 0:
-                self._increment_sequential_start_num(success_count)
+            self._batch_scanned_indices = []
+            if success_count > 0 and self._chk_auto_save.isChecked():
+                inc = max(scanned_indices) if scanned_indices else success_count
+                self._increment_sequential_start_num(inc)
 
         if action == "eject" and ok:
             self._last_film_ready = False
@@ -2407,8 +2768,9 @@ class CoolscanMainWindow(QMainWindow):
             self._tabs.setCurrentIndex(1)
             self._update_develop_preview()
         elif action == "scan_frames" and ok and self._scanned_frames:
+            if was_batch or self._combo_dev_frame.count() != len(self._scanned_frames):
+                self._refresh_dev_frame_combo()
             self._tabs.setCurrentIndex(1)
-            self._update_develop_preview()
             if was_batch and self._chk_auto_eject.isChecked():
                 self._log("[자동 배출] 일괄 스캔 완료 → SA-21 필름 배출 시작")
                 self._start_worker("eject")
@@ -2554,8 +2916,8 @@ class CoolscanMainWindow(QMainWindow):
         max_dim = max(h, w)
         if max_dim > 1400:
             scale = 1400.0 / float(max_dim)
-            nw = max(64, int(round(w * scale)))
-            nh = max(64, int(round(h * scale)))
+            nw = max(1, int(round(w * scale)))
+            nh = max(1, int(round(h * scale)))
             p_rgb = cv2.resize(raw_rgb, (nw, nh), interpolation=cv2.INTER_AREA)
             p_ir = cv2.resize(raw_ir, (nw, nh), interpolation=cv2.INTER_AREA) if raw_ir is not None else None
             proxy_dpi = max(1, int(round(res.dpi * 1400.0 / float(max_dim))))
@@ -2604,17 +2966,17 @@ class CoolscanMainWindow(QMainWindow):
         self._last_dev_pixmap = _np_to_pixmap(disp_u8)
         self._apply_dev_preview_pixmap()
         ms_tag = f" · {res.multisampling}x" if getattr(res, "multisampling", 1) > 1 else ""
+        pano_tag = f" · 파노라마 {res.tile_count}타일" if getattr(res, "tile_count", 1) > 1 else ""
         preview_tag = " · [빠른 프리뷰 · 미저장]" if fidx in self._preview_only_frames else ""
         self._lbl_dev_meta.setText(
-            f"F{fidx} · {orig_w}x{orig_h} px · {res.dpi} DPI · {res.bit_depth}-bit{ms_tag} · {ir_state_label}{preview_tag}"
+            f"F{fidx} · {orig_w}x{orig_h} px · {res.dpi} DPI · {res.bit_depth}-bit{ms_tag}{pano_tag} · {ir_state_label}{preview_tag}"
         )
+        self._lbl_dev_meta.setToolTip(self._lbl_dev_meta.text())
 
     def _on_preview_ready(self, gen: int, result: dict[str, Any]) -> None:
         if result.get("error"):
             if gen == self._preview_gen:
                 self._log(f"[프리뷰 오류] {result['error']}")
-            return
-        if gen != self._preview_gen:
             return
         fidx = result.get("fidx")
         if fidx is None or fidx not in self._scanned_frames:
@@ -2627,8 +2989,20 @@ class CoolscanMainWindow(QMainWindow):
         if analysis_entry is not None and analysis_key is not None:
             self._ir_analysis_cache[analysis_key] = analysis_entry
             self._ir_analysis_cache.move_to_end(analysis_key)
-            while len(self._ir_analysis_cache) > self._ir_analysis_cache_max:
+            def _est_bytes(entry: dict[str, Any]) -> int:
+                d = entry.get("D_rgb")
+                return int(getattr(d, "nbytes", 0)) * 22 // 10 if d is not None else 0
+            max_cache_bytes = 1_800_000_000
+            while (
+                len(self._ir_analysis_cache) > self._ir_analysis_cache_max
+                or (
+                    len(self._ir_analysis_cache) > 1
+                    and sum(_est_bytes(v) for v in self._ir_analysis_cache.values()) > max_cache_bytes
+                )
+            ):
                 self._ir_analysis_cache.popitem(last=False)
+            if gen != self._preview_gen:
+                self._preview_worker.inject_cached_analysis(analysis_key, analysis_entry)
 
         cache_entry = result.get("cache_entry")
         cache_key = result.get("cache_key")
@@ -2637,6 +3011,9 @@ class CoolscanMainWindow(QMainWindow):
             self._ir_proxy_cache.move_to_end(cache_key)
             while len(self._ir_proxy_cache) > self._ir_proxy_cache_max:
                 self._ir_proxy_cache.popitem(last=False)
+
+        if gen != self._preview_gen:
+            return
 
         res = self._scanned_frames[fidx]
         self._apply_preview_display(
@@ -2655,6 +3032,7 @@ class CoolscanMainWindow(QMainWindow):
         if fidx is None or fidx not in self._scanned_frames:
             self._preview_worker.clear_pending()
             self._last_dev_pixmap = None
+            self._preview_scroll.setWidgetResizable(True)
             self._preview_label.set_source_size(0, 0)
             self._lbl_dev_cursor.setText("좌표: -")
             self._histogram.set_image(None)
@@ -2667,6 +3045,7 @@ class CoolscanMainWindow(QMainWindow):
         cache_key = (fidx, scan_gen, params.film_type, int(round(params.ir_sensitivity * 100)))
 
         mode = self._combo_view_mode.currentIndex()
+        self._btn_compare_orig.setEnabled(mode == 0)
         if mode == 0:
             compare_orig = self._btn_compare_orig.isChecked()
             need_ir = (
@@ -2730,6 +3109,7 @@ class CoolscanMainWindow(QMainWindow):
         if proxy_ir is None:
             self._preview_worker.clear_pending()
             self._last_dev_pixmap = None
+            self._preview_scroll.setWidgetResizable(True)
             self._preview_label.set_source_size(0, 0)
             self._lbl_dev_cursor.setText("좌표: -")
             self._preview_label.setPixmap(QPixmap())
@@ -2829,6 +3209,7 @@ class CoolscanMainWindow(QMainWindow):
         if fidx is not None:
             self._frame_params[fidx] = fresh
         self._default_params = fresh
+        self._chk_ir_scan.setChecked(True)
         self._sync_dev_controls_from_params(fresh)
         self._update_develop_preview()
         self._render_strip_overview()
@@ -2967,7 +3348,11 @@ class CoolscanMainWindow(QMainWindow):
 
         if s.contains("strip/auto_y_calibrate"):
             self._chk_auto_y_cal.setChecked(s.value("strip/auto_y_calibrate", False, type=bool))
+        if s.contains("strip/prepend_lead"):
+            self._chk_prepend_lead.setChecked(s.value("strip/prepend_lead", False, type=bool))
         for key in s.allKeys():
+            if key == self._Y_OFFSET_SCHEMA_KEY:
+                continue
             if key.startswith("strip/y_offset_"):
                 model_key = key[len("strip/y_offset_") :]
                 if model_key:
@@ -2975,8 +3360,26 @@ class CoolscanMainWindow(QMainWindow):
                         self._saved_y_offsets[model_key] = float(s.value(key, 0.0, type=float))
                     except Exception:
                         pass
+        try:
+            schema_ver = int(s.value(self._Y_OFFSET_SCHEMA_KEY, 1, type=int))
+        except Exception:
+            schema_ver = 1
+        if schema_ver < self._Y_OFFSET_SCHEMA_VERSION:
+            if "LS-4000" in self._saved_y_offsets:
+                new_ls4000_offset = float(CoolscanScanner.LS4000_Y_OFFSET_MM)
+                self._saved_y_offsets["LS-4000"] = new_ls4000_offset
+                s.setValue("strip/y_offset_LS-4000", new_ls4000_offset)
+            s.setValue(self._Y_OFFSET_SCHEMA_KEY, self._Y_OFFSET_SCHEMA_VERSION)
+            s.sync()
 
-        has_layout = any(s.contains(k) for k in ("strip/offset", "strip/pitch", "strip/flen"))
+        if s.contains("strip/panorama_mode"):
+            pano_saved = s.value("strip/panorama_mode", False, type=bool)
+            self._chk_panorama_mode.blockSignals(True)
+            self._chk_panorama_mode.setChecked(pano_saved)
+            self._chk_panorama_mode.blockSignals(False)
+        self._sync_panorama_limits()
+
+        has_layout = any(s.contains(k) for k in ("strip/offset", "strip/pitch", "strip/flen", "strip/frame_count"))
         if has_layout:
             if s.contains("strip/offset"):
                 self._spin_offset.setValue(float(s.value("strip/offset", 2.5, type=float)))
@@ -2988,11 +3391,12 @@ class CoolscanMainWindow(QMainWindow):
                     if abs(saved_flen - 36.0) < 0.05:
                         saved_flen = 37.84
                     s.setValue("app/flen_default_v2", True)
-                saved_flen = min(saved_flen, self._max_single_pass_mm())
+                saved_flen = min(saved_flen, self._active_max_frame_length_mm())
                 self._spin_flen.blockSignals(True)
                 self._spin_flen.setValue(saved_flen)
                 self._spin_flen.blockSignals(False)
-            self._on_relayout_clicked()
+            saved_count = int(s.value("strip/frame_count", 0, type=int)) if s.contains("strip/frame_count") else None
+            self._on_relayout_clicked(count_override=saved_count if (saved_count and saved_count > 0) else None)
 
         geom = s.value("window/geometry")
         if geom is not None:
@@ -3021,10 +3425,14 @@ class CoolscanMainWindow(QMainWindow):
         s.setValue("develop/film_type", str(self._combo_film_type.currentData()))
         s.setValue("develop/ir_dust_removal", self._chk_ir_remove.isChecked())
 
+        s.setValue("strip/panorama_mode", self._is_panorama_mode_enabled())
+        s.setValue("strip/frame_count", len(self._strip_canvas.frames))
         s.setValue("strip/offset", float(self._spin_offset.value()))
         s.setValue("strip/pitch", float(self._spin_pitch.value()))
         s.setValue("strip/flen", float(self._spin_flen.value()))
         s.setValue("strip/auto_y_calibrate", self._chk_auto_y_cal.isChecked())
+        s.setValue("strip/prepend_lead", self._chk_prepend_lead.isChecked())
+        s.setValue(self._Y_OFFSET_SCHEMA_KEY, self._Y_OFFSET_SCHEMA_VERSION)
         for model_key, val in self._saved_y_offsets.items():
             s.setValue(f"strip/y_offset_{model_key}", float(val))
         s.setValue("window/geometry", self.saveGeometry())
@@ -3041,25 +3449,40 @@ class CoolscanMainWindow(QMainWindow):
         self._poll_timer.stop()
         self._preview_debounce_timer.stop()
         self._save_settings()
-        running_threads = [
+        scanner_threads = [
             thread
             for thread in (self._worker, self._poll_worker)
             if thread is not None and thread.isRunning()
         ]
-        if running_threads:
+        bg_threads = [
+            thread
+            for thread in (self._export_worker, self._preview_worker)
+            if thread is not None and thread.isRunning()
+        ]
+        all_running = scanner_threads + bg_threads
+        if all_running:
             event.ignore()
             self._close_pending = True
-            self._log("종료를 위해 진행 중인 스캐너 통신을 취소하고 종료를 기다립니다...")
-            for thread in running_threads:
-                thread.finished.connect(self._finish_close_when_idle)
+            self._set_busy(True)
+            close_msg = "안전 종료 중: 진행 중인 스캔/저장을 마무리하고 있습니다..."
+            self._lbl_progress.setText(close_msg)
+            self._lbl_progress.setToolTip(close_msg)
+            self._log(close_msg)
+            for thread in all_running:
+                try:
+                    thread.finished.connect(self._finish_close_when_idle, Qt.UniqueConnection)
+                except TypeError:
+                    pass
+            for thread in scanner_threads:
                 thread.cancel()
+            if self._preview_worker is not None and self._preview_worker.isRunning():
+                self._preview_worker.stop()
+            if not scanner_threads and self._export_worker is not None and self._export_worker.isRunning():
+                if not self._export_stop_sent:
+                    self._export_stop_sent = True
+                    self._export_worker.stop()
+            QTimer.singleShot(0, self._finish_close_when_idle)
             return
-        if self._export_worker and self._export_worker.isRunning():
-            self._export_worker.stop()
-            self._export_worker.wait(5000)
-        if self._preview_worker and self._preview_worker.isRunning():
-            self._preview_worker.stop()
-            self._preview_worker.wait(5000)
         try:
             self.real_scanner.close()
         except Exception:
@@ -3069,12 +3492,23 @@ class CoolscanMainWindow(QMainWindow):
     def _finish_close_when_idle(self) -> None:
         if not self._close_pending:
             return
-        if any(
+        scanner_running = any(
             thread is not None and thread.isRunning()
             for thread in (self._worker, self._poll_worker)
-        ):
+        )
+        if scanner_running:
+            return
+        if self._preview_worker is not None and self._preview_worker.isRunning():
+            self._preview_worker.stop()
+        if self._export_worker is not None and self._export_worker.isRunning():
+            if not self._export_stop_sent:
+                self._export_stop_sent = True
+                self._export_worker.stop()
+            return
+        if self._preview_worker is not None and self._preview_worker.isRunning():
             return
         self._close_pending = False
+        self._export_stop_sent = False
         QTimer.singleShot(0, self.close)
 
     def _on_about_clicked(self) -> None:

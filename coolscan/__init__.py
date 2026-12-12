@@ -3,6 +3,14 @@
 
 __version__ = "1.0.1"
 
+from .panorama import (
+    PanoramaTilePlan,
+    SeamStitchStats,
+    detect_frozen_scanlines,
+    estimate_panorama_tile_count,
+    plan_panorama_tiles_mm,
+    stitch_panorama_tiles,
+)
 from .processing import (
     RenderParams,
     append_scan_debug_log,
@@ -23,6 +31,7 @@ from .scanner import (
     ScanResult,
     ScannerIdentity,
     ScannerProfile,
+    prepend_leading_edge_to_overview,
 )
 from .scsi_transport import ScsiScanTransport, ScsiTransportError
 from .sense_codes import SenseInfo, decode_sense
@@ -57,6 +66,13 @@ __all__ = [
     "ScannerIdentity",
     "DiagnosticSnapshot",
     "ScanResult",
+    "prepend_leading_edge_to_overview",
+    "PanoramaTilePlan",
+    "SeamStitchStats",
+    "detect_frozen_scanlines",
+    "estimate_panorama_tile_count",
+    "plan_panorama_tiles_mm",
+    "stitch_panorama_tiles",
     "RenderParams",
     "append_scan_debug_log",
     "compute_raw_ir_stats",

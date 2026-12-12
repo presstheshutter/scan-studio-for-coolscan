@@ -7,8 +7,10 @@ from typing import Optional
 
 import numpy as np
 from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
+from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import QSizePolicy, QWidget
+
+from ..panorama import DEFAULT_MAX_PANORAMA_MM, estimate_panorama_tile_count
 
 
 @dataclass
@@ -27,6 +29,9 @@ class FrameBox:
 
     def end_mm(self) -> float:
         return self.y_mm + self.length_mm
+
+    def is_panorama(self, single_pass_limit_mm: float = 37.84) -> bool:
+        return self.length_mm > float(single_pass_limit_mm) + 1e-6
 
 
 class StripCanvasWidget(QWidget):
@@ -51,11 +56,14 @@ class StripCanvasWidget(QWidget):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.MinimumExpanding)
-        self._base_min_w = 680
+        self._base_min_w = 600
         self.setMinimumSize(self._base_min_w, 210)
 
         self.strip_length_mm: float = 232.0
         self.strip_height_mm: float = 25.06
+        self.single_pass_max_mm: float = self._MAX_LEN_MM
+        self.max_panorama_mm: float = DEFAULT_MAX_PANORAMA_MM
+        self.panorama_mode: bool = False
         self.max_length_mm: float = self._MAX_LEN_MM
         self._pixmap: Optional[QPixmap] = None
         self.frames: list[FrameBox] = []
@@ -68,7 +76,23 @@ class StripCanvasWidget(QWidget):
         self._exceeded_warned_in_drag: bool = False
 
     def set_max_length_mm(self, max_len_mm: float) -> None:
-        self.max_length_mm = max(self._MIN_LEN_MM, float(max_len_mm))
+        self.single_pass_max_mm = max(self._MIN_LEN_MM, float(max_len_mm))
+        if self.panorama_mode:
+            self.max_length_mm = max(self.single_pass_max_mm, float(self.max_panorama_mm))
+        else:
+            self.max_length_mm = self.single_pass_max_mm
+        self.update()
+
+    def set_panorama_mode(self, enabled: bool, max_panorama_mm: Optional[float] = None) -> None:
+        self.panorama_mode = bool(enabled)
+        if max_panorama_mm is not None:
+            self.max_panorama_mm = max(self.single_pass_max_mm, float(max_panorama_mm))
+        self.max_length_mm = (
+            max(self.single_pass_max_mm, self.max_panorama_mm)
+            if self.panorama_mode
+            else self.single_pass_max_mm
+        )
+        self.update()
 
     def zoom_level(self) -> float:
         return self._zoom
@@ -114,6 +138,7 @@ class StripCanvasWidget(QWidget):
 
         box = self.frames[self.selected_idx]
         step_y = 0.1 if (event.modifiers() & Qt.ShiftModifier) else 0.5
+        step_x = 0.05 if (event.modifiers() & Qt.ShiftModifier) else 0.2
         if key == Qt.Key_Left:
             box.y_mm = round(max(0.0, box.y_mm - step_y), 2)
             self.update()
@@ -125,12 +150,12 @@ class StripCanvasWidget(QWidget):
             self.framesChanged.emit()
             event.accept()
         elif key == Qt.Key_Up:
-            box.x_mm = round(max(0.0, box.x_mm - 0.2), 2)
+            box.x_mm = round(max(0.0, box.x_mm - step_x), 2)
             self.update()
             self.framesChanged.emit()
             event.accept()
         elif key == Qt.Key_Down:
-            box.x_mm = round(min(max(0.0, self.strip_height_mm - box.height_mm), box.x_mm + 0.2), 2)
+            box.x_mm = round(min(max(0.0, self.strip_height_mm - box.height_mm), box.x_mm + step_x), 2)
             self.update()
             self.framesChanged.emit()
             event.accept()
@@ -280,10 +305,17 @@ class StripCanvasWidget(QWidget):
         pos = QPointF(event.pos())
         sr = self._strip_rect()
         if self._drag_mode and 0 <= self.selected_idx < len(self.frames) and self._drag_orig_box:
+            if not (event.buttons() & Qt.LeftButton):
+                self._drag_mode = None
+                self._drag_orig_box = None
+                self._exceeded_warned_in_drag = False
+                self.framesChanged.emit()
+                return
             dx_mm = (pos.x() - self._drag_start_px.x()) * (self.strip_length_mm / max(1.0, sr.width()))
             dy_mm = (pos.y() - self._drag_start_px.y()) * (self.strip_height_mm / max(1.0, sr.height()))
             orig = self._drag_orig_box
             box = self.frames[self.selected_idx]
+            exceeded_limit: Optional[float] = None
 
             if self._drag_mode == "move":
                 new_y = min(max(0.0, orig.y_mm + dx_mm), max(0.0, self.strip_length_mm - orig.length_mm))
@@ -292,25 +324,23 @@ class StripCanvasWidget(QWidget):
                 box.x_mm = round(new_x, 2)
             elif self._drag_mode == "left":
                 right = orig.y_mm + orig.length_mm
-                min_y_limit = max(0.0, right - self.max_length_mm)
+                eff_max_len = min(self.max_length_mm, self.strip_length_mm)
+                min_y_limit = max(0.0, right - eff_max_len)
                 raw_y = orig.y_mm + dx_mm
-                if raw_y < min_y_limit and (right - max(0.0, raw_y)) > self.max_length_mm:
-                    if not self._exceeded_warned_in_drag:
-                        self._exceeded_warned_in_drag = True
-                        self.maxLengthExceeded.emit(self.max_length_mm)
+                if raw_y < min_y_limit and (right - max(0.0, raw_y)) > eff_max_len + 1e-6:
+                    exceeded_limit = eff_max_len
                 new_y = min(max(min_y_limit, raw_y), right - self._MIN_LEN_MM)
                 box.y_mm = round(new_y, 2)
-                box.length_mm = round(right - new_y, 2)
+                box.length_mm = round(right - box.y_mm, 2)
             elif self._drag_mode == "right":
+                max_allowed = min(self.max_length_mm, self.strip_length_mm)
+                eff_max_len = min(max_allowed, max(0.0, self.strip_length_mm - orig.y_mm))
                 raw_len = orig.length_mm + dx_mm
-                if raw_len > self.max_length_mm:
-                    if not self._exceeded_warned_in_drag:
-                        self._exceeded_warned_in_drag = True
-                        self.maxLengthExceeded.emit(self.max_length_mm)
+                if raw_len > max_allowed + 1e-6:
+                    exceeded_limit = max_allowed
                 new_len = min(
-                    self.max_length_mm,
+                    eff_max_len,
                     max(self._MIN_LEN_MM, raw_len),
-                    self.strip_length_mm - orig.y_mm,
                 )
                 box.length_mm = round(new_len, 2)
             elif self._drag_mode == "top":
@@ -327,6 +357,9 @@ class StripCanvasWidget(QWidget):
 
             self.update()
             self.framesChanged.emit()
+            if exceeded_limit is not None and not self._exceeded_warned_in_drag:
+                self._exceeded_warned_in_drag = True
+                self.maxLengthExceeded.emit(exceeded_limit)
             return
 
         _, hover_mode = self._hit_test(pos)
@@ -385,9 +418,13 @@ class StripCanvasWidget(QWidget):
             mm += 10
 
         # Draw frame crop boxes
+        tag_font = QFont("Malgun Gothic", 8, QFont.Bold)
+        tag_fm = QFontMetricsF(tag_font)
         for idx, box in enumerate(self.frames):
             r = self._box_to_rect(box, sr)
             is_sel = idx == self.selected_idx
+            is_pano = box.is_panorama(self.single_pass_max_mm)
+            n_tiles = estimate_panorama_tile_count(box.length_mm, self.single_pass_max_mm) if is_pano else 1
 
             if not box.enabled:
                 pen = QPen(QColor("#697282"), 1.5, Qt.DashLine)
@@ -397,6 +434,10 @@ class StripCanvasWidget(QWidget):
                 pen = QPen(QColor("#ffb703"), 2.4, Qt.SolidLine)
                 fill = QColor(255, 183, 3, 28)
                 badge_bg = QColor("#ffb703")
+            elif is_pano:
+                pen = QPen(QColor("#c084fc"), 2.0, Qt.SolidLine)
+                fill = QColor(192, 132, 252, 22)
+                badge_bg = QColor("#9333ea")
             else:
                 pen = QPen(QColor("#38bdf8"), 1.8, Qt.SolidLine)
                 fill = QColor(56, 189, 248, 18)
@@ -405,6 +446,14 @@ class StripCanvasWidget(QWidget):
             p.setPen(pen)
             p.setBrush(fill)
             p.drawRect(r)
+
+            # Subtle internal tile-split guide ticks for multi-tile panorama frames
+            if is_pano and n_tiles > 1 and box.enabled:
+                guide_pen = QPen(QColor("#e9d5ff" if is_sel else "#c084fc"), 1.0, Qt.DotLine)
+                p.setPen(guide_pen)
+                for k in range(1, n_tiles):
+                    gx = r.left() + r.width() * (float(k) / float(n_tiles))
+                    p.drawLine(QPointF(gx, r.top() + 2.0), QPointF(gx, r.bottom() - 2.0))
 
             # Edge drag handles on selected frame
             if is_sel:
@@ -419,12 +468,14 @@ class StripCanvasWidget(QWidget):
                     p.drawEllipse(QPointF(cx, cy), 4.0, 4.0)
 
             # Frame index pill tag above top-left corner
-            tag = f"{box.label()}" + ("" if box.enabled else " (제외)")
-            tag_w = 56.0 if not box.enabled else 34.0
-            tag_rect = QRectF(r.left(), max(4.0, sr.top() - 20.0), tag_w, 17.0)
+            base_tag = f"{box.label()} · {n_tiles}T" if is_pano else box.label()
+            tag = base_tag + ("" if box.enabled else " (제외)")
+            tag_w = max(34.0, tag_fm.horizontalAdvance(tag) + 12.0)
+            tag_x = min(r.left(), max(4.0, float(self.width()) - tag_w - 4.0))
+            tag_rect = QRectF(tag_x, max(4.0, sr.top() - 20.0), tag_w, 17.0)
             p.setPen(Qt.NoPen)
             p.setBrush(badge_bg)
             p.drawRoundedRect(tag_rect, 3, 3)
             p.setPen(QColor("#0b0f14") if is_sel else QColor("#f8fafc"))
-            p.setFont(QFont("Malgun Gothic", 8, QFont.Bold))
+            p.setFont(tag_font)
             p.drawText(tag_rect, Qt.AlignCenter, tag)

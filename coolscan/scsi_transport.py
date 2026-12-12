@@ -32,13 +32,25 @@ _FATAL_WIN_ERRORS = {5, 6, 21, 22, 31, 121, 1167}
 ERROR_FILE_NOT_FOUND = 2
 ERROR_INVALID_HANDLE = 6
 ERROR_OPERATION_ABORTED = 995
+ERROR_IO_PENDING = 997
 ERROR_DEVICE_NOT_CONNECTED = 1167
 ERROR_NOT_FOUND = 1168
+FILE_FLAG_OVERLAPPED = 0x40000000
 _DISCONNECT_WIN_ERRORS = {
     ERROR_FILE_NOT_FOUND,
     ERROR_INVALID_HANDLE,
     ERROR_DEVICE_NOT_CONNECTED,
 }
+
+
+class _OVERLAPPED(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_size_t),
+        ("InternalHigh", ctypes.c_size_t),
+        ("Offset", wintypes.DWORD),
+        ("OffsetHigh", wintypes.DWORD),
+        ("hEvent", wintypes.HANDLE),
+    ]
 
 SUPPORTED_SCSI_MODELS = (
     ("LS-4000", "LS-4000", "Coolscan 4000 ED (LS-4000)"),
@@ -74,6 +86,56 @@ def _map_scsi_model(product: str) -> tuple[str, str]:
     return code, (product.strip() or "Coolscan 4000 ED")
 
 
+def _device_io_control_overlapped(
+    k32,
+    handle: int,
+    ioctl_code: int,
+    in_buf,
+    in_size: int,
+    out_buf,
+    out_size: int,
+) -> tuple[bool, int, int]:
+    """Execute DeviceIoControl on a FILE_FLAG_OVERLAPPED handle so CancelIoEx can abort it."""
+    event = k32.CreateEventW(None, True, False, None)
+    if not event:
+        err = ctypes.get_last_error()
+        return False, int(err), 0
+
+    ov = _OVERLAPPED()
+    ov.hEvent = wintypes.HANDLE(event)
+    ret = wintypes.DWORD(0)
+    try:
+        ok = k32.DeviceIoControl(
+            wintypes.HANDLE(handle),
+            ioctl_code,
+            in_buf,
+            in_size,
+            out_buf,
+            out_size,
+            ctypes.byref(ret),
+            ctypes.byref(ov),
+        )
+        if ok:
+            return True, 0, int(ret.value)
+
+        err = ctypes.get_last_error()
+        if err != ERROR_IO_PENDING:
+            return False, int(err), int(ret.value)
+
+        ok_wait = k32.GetOverlappedResult(
+            wintypes.HANDLE(handle),
+            ctypes.byref(ov),
+            ctypes.byref(ret),
+            True,
+        )
+        if ok_wait:
+            return True, 0, int(ret.value)
+        err_wait = ctypes.get_last_error()
+        return False, int(err_wait), int(ret.value)
+    finally:
+        k32.CloseHandle(wintypes.HANDLE(event))
+
+
 def _exec_raw_ioctl(
     k32,
     handle: int,
@@ -81,6 +143,7 @@ def _exec_raw_ioctl(
     direction: int,
     data_out: bytes = b"",
     alloc_len: int = 0,
+    overlapped: bool = False,
 ) -> tuple[bool, int, int, bytes, bytes]:
     """Execute one IOCTL_SCSISCAN_CMD call and return (ok, win_err, srb_status, sense_raw, data_in)."""
     if len(cdb) > 16:
@@ -116,19 +179,33 @@ def _exec_raw_ioctl(
         cmd.SrbFlags = SRB_FLAGS_NO_DATA_TRANSFER
         cmd.TransferLength = 0
 
-    ret = wintypes.DWORD(0)
-    ok = k32.DeviceIoControl(
-        handle,
-        IOCTL_SCSISCAN_CMD,
-        ctypes.byref(cmd),
-        ctypes.sizeof(cmd),
-        out_buf,
-        out_len,
-        ctypes.byref(ret),
-        None,
-    )
-    err = 0 if ok else ctypes.get_last_error()
-    data_in = out_buf.raw[: ret.value] if (direction == ScannerTransport.DIR_IN and out_buf is not None) else b""
+    if overlapped:
+        ok, err, n_ret = _device_io_control_overlapped(
+            k32,
+            handle,
+            IOCTL_SCSISCAN_CMD,
+            ctypes.byref(cmd),
+            ctypes.sizeof(cmd),
+            out_buf,
+            out_len,
+        )
+    else:
+        ret = wintypes.DWORD(0)
+        ok_raw = k32.DeviceIoControl(
+            handle,
+            IOCTL_SCSISCAN_CMD,
+            ctypes.byref(cmd),
+            ctypes.sizeof(cmd),
+            out_buf,
+            out_len,
+            ctypes.byref(ret),
+            None,
+        )
+        ok = bool(ok_raw)
+        err = 0 if ok else int(ctypes.get_last_error())
+        n_ret = int(ret.value)
+
+    data_in = out_buf.raw[:n_ret] if (direction == ScannerTransport.DIR_IN and out_buf is not None) else b""
     return bool(ok), int(err), int(srb_st.value), bytes(sense_arr), data_in
 
 
@@ -139,15 +216,21 @@ class ScsiScanTransport(ScannerTransport):
         super().__init__()
         self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._k32.CreateFileW.restype = wintypes.HANDLE
+        self._k32.CreateEventW.restype = wintypes.HANDLE
         self._handle: Optional[int] = None
         self._device_path = device_path
         self._read_timeout_s = read_timeout_s
         self._write_timeout_s = write_timeout_s
         self._io_lock = threading.RLock()
+        self._needs_recovery: bool = False
 
     @property
     def is_open(self) -> bool:
         return self._handle is not None
+
+    @property
+    def needs_recovery(self) -> bool:
+        return self._needs_recovery
 
     @classmethod
     def discover(cls) -> list[DeviceSummary]:
@@ -228,7 +311,7 @@ class ScsiScanTransport(ScannerTransport):
                 0,  # Exclusive lock while session is open
                 None,
                 3,  # OPEN_EXISTING
-                0,
+                FILE_FLAG_OVERLAPPED,
                 None,
             )
             if h == invalid:
@@ -239,7 +322,7 @@ class ScsiScanTransport(ScannerTransport):
                     0x00000001 | 0x00000002,
                     None,
                     3,
-                    0,
+                    FILE_FLAG_OVERLAPPED,
                     None,
                 )
             if h == invalid:
@@ -253,6 +336,7 @@ class ScsiScanTransport(ScannerTransport):
 
             self._handle = h
             self.summary = target
+            self._needs_recovery = False
             self.set_timeouts(self._read_timeout_s, self._write_timeout_s)
             return target
 
@@ -287,25 +371,31 @@ class ScsiScanTransport(ScannerTransport):
             if self._handle is None:
                 return
             timeout_val = wintypes.ULONG(max(5, int(read_s), int(write_s)))
-            ret = wintypes.DWORD(0)
-            self._k32.DeviceIoControl(
+            _device_io_control_overlapped(
+                self._k32,
                 self._handle,
                 IOCTL_SCSISCAN_SET_TIMEOUT,
                 ctypes.byref(timeout_val),
                 ctypes.sizeof(timeout_val),
                 None,
                 0,
-                ctypes.byref(ret),
-                None,
             )
 
     def recover(self) -> None:
         with self._io_lock:
             was_open = self._handle is not None
+            target_path = self.summary.device_path if self.summary is not None else self._device_path
             if was_open:
+                try:
+                    self.cancel_io()
+                except Exception:
+                    pass
                 self.close()
+                if self._device_path is None and target_path is not None:
+                    self._device_path = target_path
                 self.open()
                 self.set_timeouts(self._read_timeout_s, self._write_timeout_s)
+            self._needs_recovery = False
 
     def execute_cdb(
         self,
@@ -329,7 +419,17 @@ class ScsiScanTransport(ScannerTransport):
                 direction=direction,
                 data_out=data_out,
                 alloc_len=alloc_len,
+                overlapped=True,
             )
+
+            if not ok and err == ERROR_OPERATION_ABORTED:
+                self._needs_recovery = True
+                raise ScsiTransportError(
+                    f"FireWire SCSI I/O 중단됨 (CDB={cdb.hex(' ')}, WinError {err}: {ctypes.FormatError(err).strip()})",
+                    winerror=ERROR_OPERATION_ABORTED,
+                    disconnected=False,
+                    aborted=True,
+                )
 
             base_status = srb_status & 0x3F
             has_sense = bool(srb_status & SRB_STATUS_AUTOSENSE_VALID)
@@ -350,13 +450,22 @@ class ScsiScanTransport(ScannerTransport):
                 return data_in, SenseInfo(b"", 0, 0, 0, 0)
 
             if base_status == SRB_STATUS_ERROR and cdb[0] != 0x03:
-                rs_ok, _rs_err, rs_st, _rs_sen, rs_data = _exec_raw_ioctl(
+                rs_ok, rs_err, rs_st, _rs_sen, rs_data = _exec_raw_ioctl(
                     self._k32,
                     self._handle,
                     cdb=bytes([0x03, 0x00, 0x00, 0x00, 18, 0x00]),
                     direction=self.DIR_IN,
                     alloc_len=18,
+                    overlapped=True,
                 )
+                if not rs_ok and rs_err == ERROR_OPERATION_ABORTED:
+                    self._needs_recovery = True
+                    raise ScsiTransportError(
+                        f"FireWire SCSI I/O 중단됨 (CDB=03 00 00 00 12 00, WinError {rs_err})",
+                        winerror=ERROR_OPERATION_ABORTED,
+                        disconnected=False,
+                        aborted=True,
+                    )
                 if rs_ok and (rs_st & 0x3F) in (SRB_STATUS_SUCCESS, SRB_STATUS_DATA_OVERRUN) and rs_data:
                     return data_in, decode_sense(rs_data)
 
