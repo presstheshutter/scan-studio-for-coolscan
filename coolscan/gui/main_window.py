@@ -618,10 +618,15 @@ class ScanWorker(QThread):
                         )
                     else:
                         lead_mm = float(getattr(res, "lead_prepended_mm", 0.0) or 0.0)
+                        cal_extra = _filter_supported_kwargs(
+                            self.scanner.calibrate_strip_y_offset,
+                            {"calibrate_roll_scale": bool(self.scan_cfg.get("calibrate_roll_scale", False))},
+                        )
                         measured, conf, used_frame = self.scanner.calibrate_strip_y_offset(
                             res,
                             cancel_event=self.cancel_event,
                             progress_cb=lambda frac, msg: self._emit_prog(0.65 + 0.35 * frac, msg),
+                            **cal_extra,
                         )
                         self.yOffsetCalibrated.emit(measured, float(conf), int(used_frame))
                         lead_suffix = f" · 선단 +{lead_mm:.1f} mm 복구" if lead_mm > 0.0 else ""
@@ -1463,6 +1468,9 @@ class CoolscanMainWindow(QMainWindow):
         self._scanned_frames: dict[int, ScanResult] = {}
         self._preview_only_frames: set[int] = set()
         self._saved_y_offsets: dict[str, float] = {}
+        self._saved_roll_y_scales: dict[str, float] = {}
+        self._saved_roll_scale_enabled: dict[str, bool] = {}
+        self._last_roll_scale_probed: bool = False
         self._frame_scan_gen: dict[int, int] = {}
         self._preview_gen: int = 0
         self._preview_proxies: dict[int, tuple[np.ndarray, Optional[np.ndarray], int]] = {}
@@ -1801,6 +1809,23 @@ class CoolscanMainWindow(QMainWindow):
         self._btn_roll_layout.setToolTip("현재 시작 위치·간격·컷 길이로 필름 끝까지 프레임을 채웁니다 (최대 40컷).")
         self._btn_roll_layout.clicked.connect(self._apply_roll_preset)
         row_roll.addWidget(self._btn_roll_layout)
+        self._chk_roll_scale_cal = QCheckBox("롤 배율 보정")
+        self._chk_roll_scale_cal.setChecked(False)
+        self._chk_roll_scale_cal.setToolTip(
+            "SA-30 롤 모드에서 6컷/30컷 추가 프로브로 이송 배율을 1회 실측해 기종별로 기억합니다.\n"
+            "• LS-4000: 기본 1.0000이 정확해 기본 꺼짐 (불필요한 필름 왕복·스크래치 방지)\n"
+            "• LS-5000 / LS-50: 기본 켜짐, 1회 측정 후 다음 롤부터는 재측정 없이 자동 적용됩니다."
+        )
+        self._chk_roll_scale_cal.toggled.connect(self._on_roll_scale_cal_toggled)
+        row_roll.addWidget(self._chk_roll_scale_cal)
+        self._btn_roll_scale_reset = QPushButton("배율 재측정")
+        self._btn_roll_scale_reset.setStyleSheet("padding: 3px 6px; font-size: 11px;")
+        self._btn_roll_scale_reset.setToolTip(
+            "현재 기종에 기억된 SA-30 롤 이송 배율을 초기화해 다음 프리뷰에서 1회 다시 측정합니다."
+        )
+        self._btn_roll_scale_reset.setVisible(False)
+        self._btn_roll_scale_reset.clicked.connect(lambda _=False: self._on_roll_scale_reset_clicked())
+        row_roll.addWidget(self._btn_roll_scale_reset)
         self._btn_roll_prev = QPushButton("◀ 이전 6컷")
         self._btn_roll_prev.setStyleSheet("padding: 4px 6px;")
         self._btn_roll_prev.setToolTip("롤 필름의 이전 6컷 구간으로 이동해 프리뷰를 다시 스캔합니다.")
@@ -3549,6 +3574,53 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_canvas.set_frames(boxes, select_idx=0)
         self._log(f"[롤 컷 자동 배치] {len(boxes)}컷 배치 (시작 {start:.1f} mm, 간격 {pitch:.1f} mm)")
 
+    @staticmethod
+    def _default_roll_scale_cal_for_model(model_key: str) -> bool:
+        return model_key in ("LS-50", "LS-5000")
+
+    def _sync_roll_scale_ui(self) -> None:
+        if not hasattr(self, "_chk_roll_scale_cal"):
+            return
+        scanner = self._active_scanner()
+        model_key = self._scanner_model_key(scanner)
+        enabled = bool(
+            self._saved_roll_scale_enabled.get(model_key, self._default_roll_scale_cal_for_model(model_key))
+        )
+        cached = self._saved_roll_y_scales.get(model_key)
+        self._chk_roll_scale_cal.blockSignals(True)
+        self._chk_roll_scale_cal.setChecked(enabled)
+        self._chk_roll_scale_cal.setText(f"롤 배율 보정 ({cached:.4f})" if cached is not None else "롤 배율 보정")
+        self._chk_roll_scale_cal.blockSignals(False)
+        if hasattr(self, "_btn_roll_scale_reset"):
+            self._btn_roll_scale_reset.setVisible(cached is not None)
+        if hasattr(scanner, "set_roll_y_scale"):
+            if enabled and cached is not None:
+                scanner.set_roll_y_scale(cached)
+            elif not enabled:
+                scanner.set_roll_y_scale(None)
+
+    def _on_roll_scale_cal_toggled(self, checked: bool) -> None:
+        model_key = self._scanner_model_key(self._active_scanner())
+        self._saved_roll_scale_enabled[model_key] = bool(checked)
+        if self._settings is not None:
+            self._settings.setValue(f"strip/roll_scale_cal_{model_key}", bool(checked))
+        self._sync_roll_scale_ui()
+
+    def _on_roll_scale_reset_clicked(self) -> None:
+        scanner = self._active_scanner()
+        model_key = self._scanner_model_key(scanner)
+        self._saved_roll_y_scales.pop(model_key, None)
+        self._saved_roll_scale_enabled[model_key] = True
+        if self._settings is not None:
+            self._settings.remove(f"strip/roll_y_scale_{model_key}")
+            self._settings.setValue(f"strip/roll_scale_cal_{model_key}", True)
+        if hasattr(scanner, "set_roll_y_scale"):
+            scanner.set_roll_y_scale(None)
+        self._sync_roll_scale_ui()
+        self._log(
+            f"[롤 배율 보정] {model_key} 기억된 롤 이송 배율을 초기화했습니다 — 다음 프리뷰 시 1회 재측정합니다."
+        )
+
     def _sync_roll_ui(self) -> None:
         """Show the SA-30 roll section stepper only for roll feeders; never affects SA-21/MA-21/LS-9000."""
         if not hasattr(self, "_roll_bar"):
@@ -3560,6 +3632,7 @@ class CoolscanMainWindow(QMainWindow):
         self._roll_bar.setVisible(supported)
         if not supported:
             return
+        self._sync_roll_scale_ui()
         n = int(getattr(scanner, "ROLL_SECTION_FRAMES", 6))
         adv = float(getattr(scanner, "roll_section_advance_mm", 228.0))
         max_idx = int(float(getattr(scanner, "max_roll_base_mm", 0.0)) // adv)
@@ -5242,28 +5315,66 @@ class CoolscanMainWindow(QMainWindow):
         self._spin_y_offset.setValue(val)
         self._spin_y_offset.blockSignals(False)
         self._log(f"[자동 Y보정] {val:+.2f} mm 적용 (신뢰도 {conf:.2f}, F{used_frame} 기준)")
-        roll_scale = getattr(scanner, "_roll_y_scale", None)
-        if roll_scale is not None and self._roll_sections_supported():
-            self._log(f"[롤 이송 배율] SA-30 모드 2점 프로브 실측 배율 {float(roll_scale):.4f} 적용")
+        if self._roll_sections_supported():
+            roll_scale = getattr(scanner, "_roll_y_scale", None)
+            if self._last_roll_scale_probed and roll_scale is not None:
+                self._saved_roll_y_scales[model_key] = float(roll_scale)
+                if self._settings is not None:
+                    self._settings.setValue(f"strip/roll_y_scale_{model_key}", float(roll_scale))
+                self._sync_roll_scale_ui()
+                self._log(
+                    f"[롤 이송 배율] {model_key} SA-30 1회 실측 배율 {float(roll_scale):.4f} 저장 완료 "
+                    "(이후 롤에서는 재측정 없이 자동 적용)"
+                )
+            elif (
+                roll_scale is not None
+                and hasattr(self, "_chk_roll_scale_cal")
+                and self._chk_roll_scale_cal.isChecked()
+            ):
+                self._log(
+                    f"[롤 이송 배율] {model_key} 기억된 SA-30 배율 {float(roll_scale):.4f} 재사용 (추가 이송 생략)"
+                )
+            self._last_roll_scale_probed = False
 
     def _on_scan_strip_clicked(self) -> None:
         self._reset_holder_af()
         is_ma21 = self._is_ma21_adapter()
+        scanner = self._active_scanner()
+        model_key = self._scanner_model_key(scanner)
+        need_roll_scale_probe = False
         if is_ma21:
             auto_cal = False
             prepend_lead = False
             safe_slot = False
+            self._last_roll_scale_probed = False
             self._log("MA-21 슬라이드 프리뷰 스캔 시작...")
             full_strip_len = float(self._max_single_pass_mm())
         else:
             auto_cal = self._chk_auto_y_cal.isChecked() if hasattr(self, "_chk_auto_y_cal") else True
             prepend_lead = self._chk_prepend_lead.isChecked() if hasattr(self, "_chk_prepend_lead") else False
             safe_slot = self._chk_safe_slot_preview.isChecked() if hasattr(self, "_chk_safe_slot_preview") else False
-            if float(getattr(self._active_scanner(), "roll_base_mm", 0.0) or 0.0) > 0.0:
+            if float(getattr(scanner, "roll_base_mm", 0.0) or 0.0) > 0.0:
                 # SA-30 롤 2구간 이후(전체 프리뷰 해제·미지원 시): 1구간 Y보정·이송 배율을 쓰는 슬롯 분할 프리뷰
                 auto_cal = False
                 prepend_lead = False
                 safe_slot = True
+            roll_scale_enabled = bool(
+                self._roll_sections_supported()
+                and hasattr(self, "_chk_roll_scale_cal")
+                and self._chk_roll_scale_cal.isChecked()
+            )
+            cached_scale = self._saved_roll_y_scales.get(model_key)
+            if roll_scale_enabled and cached_scale is not None:
+                if hasattr(scanner, "set_roll_y_scale"):
+                    scanner.set_roll_y_scale(cached_scale)
+                need_roll_scale_probe = False
+            elif roll_scale_enabled:
+                need_roll_scale_probe = True
+            else:
+                if hasattr(scanner, "set_roll_y_scale"):
+                    scanner.set_roll_y_scale(None)
+                need_roll_scale_probe = False
+            self._last_roll_scale_probed = bool(auto_cal and need_roll_scale_probe)
             mode_suffix = " (슬롯 분할 모드)" if safe_slot else ""
             if auto_cal and prepend_lead:
                 self._log(f"통스트립 전체 프리뷰 + 선단 보강 + 자동 Y보정 시작 (100 DPI){mode_suffix}...")
@@ -5274,7 +5385,7 @@ class CoolscanMainWindow(QMainWindow):
             else:
                 self._log(f"통스트립 전체 프리뷰 스캔 시작 (100 DPI){mode_suffix}...")
             full_strip_len = (
-                float(getattr(self._active_scanner(), "strip_length_mm", 232.0))
+                float(getattr(scanner, "strip_length_mm", 232.0))
                 if (((not is_ma21) and self._roll_full_preview_enabled()) or not self._roll_sections_supported())
                 else 232.0
             )
@@ -5285,6 +5396,7 @@ class CoolscanMainWindow(QMainWindow):
                 "strip_length_mm": full_strip_len,
                 "strip_height_mm": self._strip_height_mm,
                 "auto_y_calibrate": auto_cal,
+                "calibrate_roll_scale": bool(need_roll_scale_probe),
                 "prepend_lead": prepend_lead,
                 "use_frame_ae": bool(self._chk_frame_ae.isChecked()) if hasattr(self, "_chk_frame_ae") else True,
                 "film_type": self._active_film_type(),
@@ -7204,6 +7316,22 @@ class CoolscanMainWindow(QMainWindow):
             s.setValue(self._Y_OFFSET_SCHEMA_KEY, self._Y_OFFSET_SCHEMA_VERSION)
             s.sync()
 
+        for model_key in ("LS-50", "LS-4000", "LS-5000"):
+            sc_key = f"strip/roll_y_scale_{model_key}"
+            if s.contains(sc_key):
+                try:
+                    val = float(s.value(sc_key, 0.0, type=float))
+                    if 0.96 <= val <= 1.05:
+                        self._saved_roll_y_scales[model_key] = val
+                except Exception:
+                    pass
+            en_key = f"strip/roll_scale_cal_{model_key}"
+            if s.contains(en_key):
+                try:
+                    self._saved_roll_scale_enabled[model_key] = bool(s.value(en_key, False, type=bool))
+                except Exception:
+                    pass
+
         if s.contains("strip/panorama_mode"):
             pano_saved = s.value("strip/panorama_mode", False, type=bool)
             self._chk_panorama_mode.blockSignals(True)
@@ -7280,6 +7408,10 @@ class CoolscanMainWindow(QMainWindow):
         s.setValue(self._Y_OFFSET_SCHEMA_KEY, self._Y_OFFSET_SCHEMA_VERSION)
         for model_key, val in self._saved_y_offsets.items():
             s.setValue(f"strip/y_offset_{model_key}", float(val))
+        for model_key, val in self._saved_roll_y_scales.items():
+            s.setValue(f"strip/roll_y_scale_{model_key}", float(val))
+        for model_key, enabled in self._saved_roll_scale_enabled.items():
+            s.setValue(f"strip/roll_scale_cal_{model_key}", bool(enabled))
         s.setValue("window/geometry", self.saveGeometry())
         s.sync()
 

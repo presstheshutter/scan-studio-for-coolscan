@@ -415,6 +415,82 @@ class TestSa30RollSections(unittest.TestCase):
                 win._preview_worker.wait(5000)
                 win.close()
 
+    def test_roll_scale_checkbox_defaults_cache_and_ls4000_off(self) -> None:
+        # 1. Direct scanner test: calibrate_roll_scale=False skips far 6-cut/30-cut probes
+        sc_p, tm_p = _scanner("LS-5000 ED", max_frames=40, physics=True, motor_scale=1.004, overview_start_mm=1.0)
+        ov_p = sc_p.scan_strip_overview(prepend_lead=False, roll_full_preview=True)
+        tm_p.set_window_calls.clear()
+        measured, _, _ = sc_p.calibrate_strip_y_offset(ov_p, calibrate_roll_scale=False)
+        self.assertIsNotNone(measured)
+        self.assertIsNone(sc_p._roll_y_scale)
+        # Only the near F1 probe ran (no far probe beyond 150 mm)
+        far_probes = [c for c in tm_p.set_window_calls if c["wid"] == 1 and c["y_off"] > 150.0 * MUD_PER_MM]
+        self.assertEqual(far_probes, [])
+
+        sc4, _ = _scanner("LS-4000 ED", max_frames=40)
+        self.assertAlmostEqual(sc4.y_scale(), 1.0, places=6)
+
+        # 2. Headless GUI: per-model defaults, 1-time measure & cache, reset, width <= 1340
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "roll_scale.ini")
+            settings = QSettings(ini_path, QSettings.IniFormat)
+            win = CoolscanMainWindow(
+                initial_simulation=False,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=settings,
+            )
+            try:
+                captured_cfgs: list[dict] = []
+                win._start_worker = lambda _action, **kw: captured_cfgs.append(dict(kw.get("cfg", {})))  # type: ignore[method-assign]
+
+                # LS-4000: default OFF, no far probe
+                win.real_scanner = sc4
+                win._sync_roll_ui()
+                self.assertFalse(win._chk_roll_scale_cal.isChecked())
+                self.assertFalse(win._btn_roll_scale_reset.isVisibleTo(win._roll_bar))
+                self.assertLessEqual(win.minimumSizeHint().width(), 1340)
+                win._on_scan_strip_clicked()
+                self.assertFalse(captured_cfgs[-1]["calibrate_roll_scale"])
+
+                # LS-5000: default ON, first preview probes once
+                sc5, _ = _scanner("LS-5000 ED", max_frames=40)
+                win.real_scanner = sc5
+                win._sync_roll_ui()
+                self.assertTrue(win._chk_roll_scale_cal.isChecked())
+                self.assertFalse(win._btn_roll_scale_reset.isVisibleTo(win._roll_bar))
+                win._on_scan_strip_clicked()
+                self.assertTrue(captured_cfgs[-1]["calibrate_roll_scale"])
+
+                # Calibration completes -> cached for LS-5000, shown in UI, next preview skips probe
+                sc5.set_roll_y_scale(1.0042)
+                win._on_y_offset_calibrated(2.5, 0.95, 1)
+                self.assertAlmostEqual(win._saved_roll_y_scales["LS-5000"], 1.0042, places=6)
+                self.assertIn("1.0042", win._chk_roll_scale_cal.text())
+                self.assertTrue(win._btn_roll_scale_reset.isVisibleTo(win._roll_bar))
+                win._on_scan_strip_clicked()
+                self.assertFalse(captured_cfgs[-1]["calibrate_roll_scale"])
+                self.assertAlmostEqual(sc5._roll_y_scale, 1.0042, places=6)
+
+                # Reset clears cache and re-arms 1-time measurement
+                win._on_roll_scale_reset_clicked()
+                self.assertNotIn("LS-5000", win._saved_roll_y_scales)
+                self.assertIsNone(sc5._roll_y_scale)
+                self.assertFalse(win._btn_roll_scale_reset.isVisibleTo(win._roll_bar))
+                win._on_scan_strip_clicked()
+                self.assertTrue(captured_cfgs[-1]["calibrate_roll_scale"])
+
+                # Switching back to LS-4000 stays OFF and does NOT inherit LS-5000 scale
+                win.real_scanner = sc4
+                win._sync_roll_ui()
+                self.assertFalse(win._chk_roll_scale_cal.isChecked())
+                self.assertIsNone(sc4._roll_y_scale)
+            finally:
+                win._simulation_mode = True
+                win._preview_worker.stop()
+                win._preview_worker.wait(5000)
+                win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

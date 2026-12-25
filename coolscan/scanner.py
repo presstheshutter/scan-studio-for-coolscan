@@ -861,6 +861,14 @@ class CoolscanScanner:
             return float(self.LS5000_Y_SCALE)
         return 1.0
 
+    def set_roll_y_scale(self, scale: Optional[float]) -> None:
+        if scale is None:
+            self._roll_y_scale = None
+            return
+        val = float(scale)
+        if 0.96 <= val <= 1.05:
+            self._roll_y_scale = val
+
     @property
     def supports_multisampling(self) -> bool:
         return bool(self.profile.supports_multisampling)
@@ -4595,6 +4603,7 @@ class CoolscanScanner:
         overview_result: "ScanResult",
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
+        calibrate_roll_scale: bool = True,
     ) -> tuple[Optional[float], float, int]:
         """Run a fast single-pass scan_kind=0x01 probe and calibrate Y offset against the overview."""
         if self.is_single_slide_adapter:
@@ -4731,7 +4740,12 @@ class CoolscanScanner:
             })
             if measured is not None:
                 self.set_y_offset_mm(measured)
-                if self.supports_roll_sections and self.roll_base_mm <= 0.0 and matched_y_mm is not None:
+                if (
+                    calibrate_roll_scale
+                    and self.supports_roll_sections
+                    and self.roll_base_mm <= 0.0
+                    and matched_y_mm is not None
+                ):
                     refined = self._calibrate_roll_y_scale(
                         overview_result,
                         lead_mm=lead_mm,
