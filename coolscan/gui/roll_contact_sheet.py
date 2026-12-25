@@ -6,7 +6,7 @@ import sys
 from typing import Optional
 
 import numpy as np
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, Qt, pyqtSignal
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import (
     QCheckBox,
@@ -181,6 +181,7 @@ class RollContactSheetWidget(QWidget):
         self._failed_reasons: dict[int, str] = {}
         self._active_frame_index: Optional[int] = None
         self._single_pass_max_mm: float = 37.84
+        self._current_cols: int = self._COLS
         self._tiles: list[_ContactTile] = []
         self._tile_by_frame_index: dict[int, _ContactTile] = {}
 
@@ -218,11 +219,14 @@ class RollContactSheetWidget(QWidget):
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setMinimumWidth(0)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._scroll.setStyleSheet("background-color: #090f1d;")
+        self._scroll.viewport().installEventFilter(self)
 
         self._grid_host = QWidget()
+        self._grid_host.setMinimumWidth(0)
         self._grid_host.setStyleSheet("background-color: #090f1d;")
         self._grid = QGridLayout(self._grid_host)
         self._grid.setContentsMargins(8, 8, 8, 8)
@@ -234,6 +238,38 @@ class RollContactSheetWidget(QWidget):
 
     def tile_count(self) -> int:
         return len(self._tiles)
+
+    def column_count(self) -> int:
+        return self._current_cols
+
+    def _compute_columns(self) -> int:
+        vp_w = int(self._scroll.viewport().width())
+        if vp_w <= 0:
+            vp_w = int(self.width())
+        if vp_w <= 0:
+            return self._COLS
+        tile_w = _ContactTile._THUMB_W + 12
+        spacing = int(self._grid.horizontalSpacing())
+        margins = self._grid.contentsMargins()
+        h_margin = margins.left() + margins.right()
+        usable = max(1, vp_w - h_margin)
+        return max(1, (usable + spacing) // (tile_w + spacing))
+
+    def _reflow_tiles(self, force: bool = False) -> None:
+        cols = self._compute_columns()
+        if not force and cols == self._current_cols:
+            return
+        self._current_cols = cols
+        while self._grid.count():
+            self._grid.takeAt(0)
+        for i, tile in enumerate(self._tiles):
+            r, c = divmod(i, cols)
+            self._grid.addWidget(tile, r, c)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._scroll.viewport() and event.type() in (QEvent.Resize, QEvent.Show):
+            self._reflow_tiles()
+        return super().eventFilter(obj, event)
 
     def set_overview_image(
         self,
@@ -358,6 +394,7 @@ class RollContactSheetWidget(QWidget):
                 w.deleteLater()
         self._tiles.clear()
         self._tile_by_frame_index.clear()
+        self._current_cols = self._compute_columns()
 
         for i, box in enumerate(self._frames):
             pm = self._crop_thumbnail(box)
@@ -380,7 +417,7 @@ class RollContactSheetWidget(QWidget):
             tile.clicked.connect(self.frameSelected.emit)
             tile.doubleClicked.connect(self.frameDoubleClicked.emit)
             tile.toggled.connect(self.frameToggled.emit)
-            r, c = divmod(i, self._COLS)
+            r, c = divmod(i, self._current_cols)
             self._grid.addWidget(tile, r, c)
             self._tiles.append(tile)
             self._tile_by_frame_index[box.index] = tile

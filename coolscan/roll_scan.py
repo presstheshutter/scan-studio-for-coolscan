@@ -60,7 +60,7 @@ def detect_roll_frames(
     *,
     film_type: str = "color_negative",
     base_pitch_mm: float = 38.0,
-    frame_length_mm: float = 36.0,
+    frame_length_mm: float = 37.84,
     max_frames: int = 40,
     locked_calibration: Optional[dict[str, Any]] = None,
     positive_preview_u8: Optional[np.ndarray] = None,

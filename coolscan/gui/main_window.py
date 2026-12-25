@@ -4437,14 +4437,15 @@ class CoolscanMainWindow(QMainWindow):
         )
         raw_pitch = float(self._spin_pitch.value())
         raw_flen = float(self._spin_flen.value())
-        # SA-30 is strictly a 35mm roll adapter; ignore leftover medium-format/XPan or drifted QSettings
-        eff_frame_len = raw_flen if 18.0 <= raw_flen <= 40.0 else 36.0
-        if eff_frame_len >= 28.0:
-            eff_base_pitch = 38.0
-        elif eff_frame_len < 24.0:
+        # SA-30 is strictly a 35mm roll adapter; ignore leftover medium-format/XPan or drifted QSettings.
+        # Default full-frame length to single-pass max (37.84 mm) so left/right borders are slightly included
+        # with zero horizontal image loss.
+        if 18.0 <= raw_flen < 24.0:
+            eff_frame_len = raw_flen
             eff_base_pitch = 19.0
         else:
-            eff_base_pitch = raw_pitch if 20.0 <= raw_pitch <= 42.0 else 38.0
+            eff_frame_len = round(min(self._max_single_pass_mm(), 37.84), 2)
+            eff_base_pitch = 38.0
         det = detect_roll_frames(
             landscape_rgb,
             strip_length_mm=float(self._strip_len_mm),
