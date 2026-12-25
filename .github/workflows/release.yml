@@ -152,6 +152,10 @@ jobs:
         run: |
           chmod +x build_macos.sh
           ./build_macos.sh
+          if ! find "dist/ScanStudioForCoolscan.app" -name "libqcocoa.dylib" -print -quit | grep -q "libqcocoa.dylib"; then
+            echo "Missing Qt Cocoa platform plugin (libqcocoa.dylib) inside dist/ScanStudioForCoolscan.app!" >&2
+            exit 1
+          fi
 
       - name: Package macOS ZIP and compute SHA-256
         run: |
