@@ -49,13 +49,12 @@ class SimulatedCoolscanScanner:
     MAX_SINGLE_PASS_MM = 37.84
     MAX_PANORAMA_MM = DEFAULT_MAX_PANORAMA_MM
 
-    def __init__(self, strip_length_mm: float = 232.0, adapter_model: str = "SA-21"):
-        self._adapter_model = str(adapter_model or "SA-21").strip() or "SA-21"
-        self.strip_length_mm = (
-            min(float(strip_length_mm), self.MAX_SINGLE_PASS_MM)
-            if self.is_single_slide_adapter
-            else float(strip_length_mm)
-        )
+    def __init__(
+        self,
+        strip_length_mm: Optional[float] = None,
+        adapter_model: str = "SA-21",
+        roll_frames: int = 36,
+    ):
         self._opened = False
         self._lock = threading.Lock()
         self._ejected = False
@@ -64,22 +63,8 @@ class SimulatedCoolscanScanner:
         self.profile = ScannerProfile(model_key="LS-4000-SIM", supports_multisampling=True)
         self._y_offset_override_mm: Optional[float] = None
         self.simulated_strip_drift_mm: float = 0.0
-
-        # Frame layout intentionally includes a slight offset (+2.5mm) so users can test
-        # manual frame adjustment vs auto-presets, plus frame 4 is a dark night scene.
-        if self.is_single_slide_adapter:
-            self._frame_starts_mm = [round(max(0.0, (self.strip_length_mm - 36.0) * 0.5), 2)]
-        else:
-            self._frame_starts_mm = [2.5, 40.5, 78.5, 116.5, 154.5, 192.5]
         self._frame_width_mm = 36.0
         self._frame_height_mm = 24.0
-
-        # Deterministic dust specks & hairline scratches in (y_mm, x_mm) strip coordinates
-        rng = np.random.default_rng(20260501)
-        self._dust_y = rng.uniform(3.0, max(4.0, self.strip_length_mm - 3.0), size=65)
-        self._dust_x = rng.uniform(1.5, 22.5, size=65)
-        self._dust_r = rng.uniform(0.08, 0.24, size=65)
-        # 5 hairline scratches: (y0, x0, y1, x1, width_mm)
         self._scratches = [
             (18.0, 6.0, 26.5, 15.0, 0.06),
             (61.0, 18.0, 68.0, 10.5, 0.07),
@@ -87,6 +72,46 @@ class SimulatedCoolscanScanner:
             (168.0, 14.0, 175.0, 19.5, 0.05),
             (208.0, 5.5, 214.0, 12.0, 0.06),
         ]
+        self._configure_adapter(adapter_model, strip_length_mm=strip_length_mm, roll_frames=roll_frames)
+
+    def _configure_adapter(
+        self,
+        adapter_model: str,
+        strip_length_mm: Optional[float] = None,
+        roll_frames: int = 36,
+    ) -> None:
+        self._adapter_model = str(adapter_model or "SA-21").strip() or "SA-21"
+        if self.is_single_slide_adapter:
+            self.profile.max_slots = 1
+            base_len = 232.0 if strip_length_mm is None else float(strip_length_mm)
+            self.strip_length_mm = min(base_len, self.MAX_SINGLE_PASS_MM)
+            self._frame_starts_mm = [round(max(0.0, (self.strip_length_mm - 36.0) * 0.5), 2)]
+            dust_count = 65
+        elif self.is_sa30_adapter:
+            n_frames = max(1, min(40, int(roll_frames)))
+            self.profile.max_slots = 40
+            if strip_length_mm is not None:
+                self.strip_length_mm = float(strip_length_mm)
+            else:
+                self.strip_length_mm = round(min(1524.0, 4.0 + n_frames * 38.0 + 18.0), 2)
+            self._frame_starts_mm = [round(4.0 + i * 38.0, 2) for i in range(n_frames)]
+            dust_count = min(320, max(65, n_frames * 8))
+        else:
+            self.profile.max_slots = 6
+            self.strip_length_mm = 232.0 if strip_length_mm is None else float(strip_length_mm)
+            # Frame layout intentionally includes a slight offset (+2.5mm) so users can test
+            # manual frame adjustment vs auto-presets, plus frame 4 is a dark night scene.
+            self._frame_starts_mm = [2.5, 40.5, 78.5, 116.5, 154.5, 192.5]
+            dust_count = 65
+
+        rng = np.random.default_rng(20260501)
+        self._dust_y = rng.uniform(3.0, max(4.0, self.strip_length_mm - 3.0), size=dust_count)
+        self._dust_x = rng.uniform(1.5, 22.5, size=dust_count)
+        self._dust_r = rng.uniform(0.08, 0.24, size=dust_count)
+
+    def set_adapter_model(self, adapter_model: str, roll_frames: int = 36) -> None:
+        """Switch simulated adapter between SA-21, SA-30 (up to 40 frames), and MA-21."""
+        self._configure_adapter(adapter_model, strip_length_mm=None, roll_frames=roll_frames)
 
     def open(self) -> UsbDeviceSummary:
         self._opened = True
@@ -204,7 +229,11 @@ class SimulatedCoolscanScanner:
         return "LS-50 ED (SIM)"
 
     def display_adapter_name(self) -> str:
-        return "MA-21" if self.is_single_slide_adapter else "SA-21"
+        if self.is_single_slide_adapter:
+            return "MA-21"
+        if self.is_sa30_adapter:
+            return "SA-30"
+        return "SA-21"
 
     def poll_film_state(self) -> tuple[bool, bool, SenseInfo]:
         s = self.test_unit_ready()
@@ -232,6 +261,13 @@ class SimulatedCoolscanScanner:
                 raw_code="Mount",
                 model="MA-21",
                 description_ko="MA-21 (35mm 슬라이드 마운트 어댑터 · 시뮬레이션)",
+                vpd_pages={},
+            )
+        if self.is_sa30_adapter:
+            return AdapterInfo(
+                raw_code="36Strip",
+                model="SA-30",
+                description_ko="SA-30 (35mm 롤 필름 어댑터, 최대 40컷 · 시뮬레이션)",
                 vpd_pages={},
             )
         return AdapterInfo(
@@ -307,85 +343,90 @@ class SimulatedCoolscanScanner:
         pos_g = np.full((height_px, width_px), 0.015, dtype=np.float32)
         pos_b = np.full((height_px, width_px), 0.015, dtype=np.float32)
 
-        for idx, fy0 in enumerate(self._frame_starts_mm):
-            fy1 = fy0 + self._frame_width_mm
-            in_y = (ys >= fy0) & (ys <= fy1)
-            in_x = (xs >= 0.8) & (xs <= 23.2)
-            mask = in_y & in_x
-            if not np.any(mask):
-                continue
+        ys_1d = ys[:, 0]
+        xs_1d = xs[0, :]
+        c_idx = np.where((xs_1d >= 0.8) & (xs_1d <= 23.2))[0]
+        if c_idx.size > 0:
+            v_slice = np.clip((xs[:, c_idx] - 0.8) / 22.4, 0.0, 1.0)
+            for idx, fy0 in enumerate(self._frame_starts_mm):
+                fy1 = fy0 + self._frame_width_mm
+                if fy1 < y_mm or fy0 > y_mm + h_mm:
+                    continue
+                r_idx = np.where((ys_1d >= fy0) & (ys_1d <= fy1))[0]
+                if r_idx.size == 0:
+                    continue
+                u = np.clip((ys[r_idx, :] - fy0) / self._frame_width_mm, 0.0, 1.0)
+                v = v_slice
+                scene_idx = idx % 6
 
-            # Normalized local frame coords: u in [0,1] along 36mm frame length, v in [0,1] across 24mm height
-            u = np.clip((ys - fy0) / self._frame_width_mm, 0.0, 1.0)
-            v = np.clip((xs - 0.8) / 22.4, 0.0, 1.0)
+                if scene_idx == 0:
+                    sky = v < 0.56
+                    r = np.where(sky, 0.35 + 0.50 * np.exp(-((v - 0.52) * 5.0) ** 2), 0.14 + 0.12 * np.sin(u * 28.0) ** 2)
+                    g = np.where(sky, 0.42 + 0.24 * np.exp(-((v - 0.50) * 4.5) ** 2), 0.25 + 0.08 * np.cos(v * 35.0))
+                    b = np.where(sky, 0.72 - 0.35 * v, 0.44 + 0.10 * np.sin(u * 20.0))
+                    sun = ((u - 0.68) ** 2 + (v - 0.44) ** 2) < 0.008
+                    r = np.where(sun, 0.96, r)
+                    g = np.where(sun, 0.82, g)
+                    b = np.where(sun, 0.48, b)
+                elif scene_idx == 1:
+                    bg_grad = 0.25 + 0.40 * (1.0 - u)
+                    r = 0.55 * bg_grad + 0.20
+                    g = 0.36 * bg_grad + 0.12
+                    b = 0.24 * bg_grad + 0.08
+                    subject = ((u - 0.48) ** 2 / 0.035 + (v - 0.55) ** 2 / 0.09) < 1.0
+                    r = np.where(subject, 0.78 - 0.15 * np.abs(u - 0.48), r)
+                    g = np.where(subject, 0.56 - 0.12 * np.abs(v - 0.55), g)
+                    b = np.where(subject, 0.42 - 0.08 * np.abs(v - 0.55), b)
+                elif scene_idx == 2:
+                    horizon = 0.46 + 0.09 * np.sin(u * 9.0) + 0.04 * np.cos(u * 19.0)
+                    is_sky = v < horizon
+                    r = np.where(is_sky, 0.42 + 0.18 * v, 0.14 + 0.12 * np.sin(u * 40.0 + v * 15.0))
+                    g = np.where(is_sky, 0.60 + 0.15 * v, 0.42 + 0.20 * (v - horizon))
+                    b = np.where(is_sky, 0.86 - 0.10 * v, 0.18 + 0.08 * np.cos(u * 22.0))
+                elif scene_idx == 3:
+                    r = 0.025 + 0.04 * (v > 0.65)
+                    g = 0.030 + 0.045 * (v > 0.65)
+                    b = 0.060 + 0.05 * (v > 0.65)
+                    for lx, ly, col in [
+                        (0.24, 0.56, (0.95, 0.28, 0.35)),
+                        (0.45, 0.48, (0.30, 0.85, 0.92)),
+                        (0.67, 0.52, (0.96, 0.76, 0.25)),
+                        (0.81, 0.60, (0.85, 0.32, 0.88)),
+                    ]:
+                        glow = np.exp(-(((u - lx) * 14.0) ** 2 + ((v - ly) * 10.0) ** 2))
+                        refl = np.exp(-(((u - lx) * 16.0) ** 2)) * np.where(v > 0.68, np.exp(-((v - 0.68) * 4.5)), 0.0)
+                        r = r + col[0] * (glow * 0.9 + refl * 0.45)
+                        g = g + col[1] * (glow * 0.9 + refl * 0.45)
+                        b = b + col[2] * (glow * 0.9 + refl * 0.45)
+                elif scene_idx == 4:
+                    r = 0.62 + 0.25 * np.sin(u * 6.0 + v * 4.0)
+                    g = 0.34 + 0.22 * np.cos(u * 5.0 - v * 3.0)
+                    b = 0.16 + 0.12 * (1.0 - v)
+                    bloom = ((u - 0.55) ** 2 + (v - 0.45) ** 2) < 0.028
+                    r = np.where(bloom, 0.92, r)
+                    g = np.where(bloom, 0.52, g)
+                    b = np.where(bloom, 0.22, b)
+                else:
+                    ridge = 0.52 - 0.14 * np.abs(u - 0.5) + 0.05 * np.sin(u * 14.0)
+                    is_sky = v < ridge
+                    r = np.where(is_sky, 0.28 + 0.18 * v, 0.80 + 0.12 * np.sin(u * 8.0))
+                    g = np.where(is_sky, 0.52 + 0.20 * v, 0.84 + 0.10 * np.sin(u * 8.0))
+                    b = np.where(is_sky, 0.88, 0.90 + 0.06 * np.cos(v * 10.0))
 
-            if idx == 0:
-                # Frame 1: Sunset seascape
-                sky = v < 0.56
-                r = np.where(sky, 0.35 + 0.50 * np.exp(-((v - 0.52) * 5.0) ** 2), 0.14 + 0.12 * np.sin(u * 28.0) ** 2)
-                g = np.where(sky, 0.42 + 0.24 * np.exp(-((v - 0.50) * 4.5) ** 2), 0.25 + 0.08 * np.cos(v * 35.0))
-                b = np.where(sky, 0.72 - 0.35 * v, 0.44 + 0.10 * np.sin(u * 20.0))
-                sun = ((u - 0.68) ** 2 + (v - 0.44) ** 2) < 0.008
-                r = np.where(sun, 0.96, r)
-                g = np.where(sun, 0.82, g)
-                b = np.where(sun, 0.48, b)
-            elif idx == 1:
-                # Frame 2: Warm tungsten portrait / window
-                bg_grad = 0.25 + 0.40 * (1.0 - u)
-                r = 0.55 * bg_grad + 0.20
-                g = 0.36 * bg_grad + 0.12
-                b = 0.24 * bg_grad + 0.08
-                subject = ((u - 0.48) ** 2 / 0.035 + (v - 0.55) ** 2 / 0.09) < 1.0
-                r = np.where(subject, 0.78 - 0.15 * np.abs(u - 0.48), r)
-                g = np.where(subject, 0.56 - 0.12 * np.abs(v - 0.55), g)
-                b = np.where(subject, 0.42 - 0.08 * np.abs(v - 0.55), b)
-            elif idx == 2:
-                # Frame 3: Emerald mountain forest
-                horizon = 0.46 + 0.09 * np.sin(u * 9.0) + 0.04 * np.cos(u * 19.0)
-                is_sky = v < horizon
-                r = np.where(is_sky, 0.42 + 0.18 * v, 0.14 + 0.12 * np.sin(u * 40.0 + v * 15.0))
-                g = np.where(is_sky, 0.60 + 0.15 * v, 0.42 + 0.20 * (v - horizon))
-                b = np.where(is_sky, 0.86 - 0.10 * v, 0.18 + 0.08 * np.cos(u * 22.0))
-            elif idx == 3:
-                # Frame 4: Dark night cityscape (challenges naive threshold detection!)
-                r = 0.025 + 0.04 * (v > 0.65)
-                g = 0.030 + 0.045 * (v > 0.65)
-                b = 0.060 + 0.05 * (v > 0.65)
-                # Neon street signs & reflections
-                for lx, ly, col in [
-                    (0.24, 0.56, (0.95, 0.28, 0.35)),
-                    (0.45, 0.48, (0.30, 0.85, 0.92)),
-                    (0.67, 0.52, (0.96, 0.76, 0.25)),
-                    (0.81, 0.60, (0.85, 0.32, 0.88)),
-                ]:
-                    glow = np.exp(-(((u - lx) * 14.0) ** 2 + ((v - ly) * 10.0) ** 2))
-                    refl = np.exp(-(((u - lx) * 16.0) ** 2)) * np.where(v > 0.68, np.exp(-((v - 0.68) * 4.5)), 0.0)
-                    r = r + col[0] * (glow * 0.9 + refl * 0.45)
-                    g = g + col[1] * (glow * 0.9 + refl * 0.45)
-                    b = b + col[2] * (glow * 0.9 + refl * 0.45)
-            elif idx == 4:
-                # Frame 5: Autumn botanicals & sunlight
-                r = 0.62 + 0.25 * np.sin(u * 6.0 + v * 4.0)
-                g = 0.34 + 0.22 * np.cos(u * 5.0 - v * 3.0)
-                b = 0.16 + 0.12 * (1.0 - v)
-                bloom = ((u - 0.55) ** 2 + (v - 0.45) ** 2) < 0.028
-                r = np.where(bloom, 0.92, r)
-                g = np.where(bloom, 0.52, g)
-                b = np.where(bloom, 0.22, b)
-            else:
-                # Frame 6: Crisp alpine snow & azure sky
-                ridge = 0.52 - 0.14 * np.abs(u - 0.5) + 0.05 * np.sin(u * 14.0)
-                is_sky = v < ridge
-                r = np.where(is_sky, 0.28 + 0.18 * v, 0.80 + 0.12 * np.sin(u * 8.0))
-                g = np.where(is_sky, 0.52 + 0.20 * v, 0.84 + 0.10 * np.sin(u * 8.0))
-                b = np.where(is_sky, 0.88, 0.90 + 0.06 * np.cos(v * 10.0))
+                if idx >= 6:
+                    group = idx // 6
+                    gain = 0.90 + 0.06 * ((group % 3) - 1)
+                    tint = 0.03 * ((idx % 5) - 2)
+                    r = np.clip(r * gain + tint, 0.02, 0.98)
+                    g = np.clip(g * gain, 0.02, 0.98)
+                    b = np.clip(b * gain - tint, 0.02, 0.98)
 
-            # Subtle optical vignette inside each frame
-            vig = 1.0 - 0.22 * (((u - 0.5) * 1.4) ** 2 + ((v - 0.5) * 1.4) ** 2)
-            vig = np.clip(vig, 0.65, 1.0)
-            pos_r = np.where(mask, np.clip(r * vig, 0.01, 0.98), pos_r)
-            pos_g = np.where(mask, np.clip(g * vig, 0.01, 0.98), pos_g)
-            pos_b = np.where(mask, np.clip(b * vig, 0.01, 0.98), pos_b)
+                vig = np.clip(1.0 - 0.22 * (((u - 0.5) * 1.4) ** 2 + ((v - 0.5) * 1.4) ** 2), 0.65, 1.0)
+                r0, r1 = int(r_idx[0]), int(r_idx[-1]) + 1
+                c0, c1 = int(c_idx[0]), int(c_idx[-1]) + 1
+                pos_r[r0:r1, c0:c1] = np.clip(r * vig, 0.01, 0.98)
+                pos_g[r0:r1, c0:c1] = np.clip(g * vig, 0.01, 0.98)
+                pos_b[r0:r1, c0:c1] = np.clip(b * vig, 0.01, 0.98)
 
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("스캔이 취소되었습니다.")

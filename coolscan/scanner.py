@@ -2414,6 +2414,15 @@ class CoolscanScanner:
             or (sense.sense_key == 0x03 and sense.asc == 0x3B and sense.ascq in (0x00, 0x0E))
         )
 
+    @staticmethod
+    def _is_roll_trailer_sense(sense: SenseInfo) -> bool:
+        """Return True when SA-30 roll scan/overview reaches trailer end or media exhaustion."""
+        return (
+            CoolscanScanner._is_end_of_film_sense(sense)
+            or sense.sense_key == 0x03
+            or (sense.sense_key == 0x02 and sense.asc in (0x04, 0x3A))
+        )
+
     def _read_scan_lines_28_two_line(
         self,
         *,
@@ -5378,6 +5387,9 @@ class CoolscanScanner:
             self._strip_overview_exposures = dict(exposures)
 
             # Try continuous 97-DPI strip scan (0xE0/0xB4 -> 0xC1 -> scan_kind=0x02)
+            is_sa30_roll = bool(self.is_sa30_adapter or int(self.profile.max_slots) > 6)
+            b4_init_timeout_s = 60.0 if is_sa30_roll else 30.0
+            b4_wait_timeout_s = 90.0 if is_sa30_roll else 15.0
             if use_continuous:
                 cont_done = False
                 b4_active = False
@@ -5385,10 +5397,15 @@ class CoolscanScanner:
                     is_ved = self.profile.model_key in ("LS-50", "LS-5000")
                     cont_dpi = _VED_OVERVIEW_DPI
                     cont_pitch = max(1, self.profile.mud // cont_dpi)
+                    if is_sa30_roll:
+                        req_h_mud = int(round(clamped_len_mm * self.profile.mud / 25.4))
+                        max_roll_h_mud = self.profile.max_slots * self.profile.slot_pitch_mud
+                        cont_h_mud = max(_VED_OVERVIEW_LENGTH_MUD, min(max_roll_h_mud, req_h_mud))
+                    else:
+                        cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
                     if is_ved:
                         cont_lw = _VED_OVERVIEW_WIDTH_PX
                         cont_w_mud = self.profile.max_x_mud
-                        cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
                         cont_line_bytes = _VED_OVERVIEW_LINE_BYTES
                         chunk_bytes = 131072
                         line_pitch_mud = (
@@ -5399,7 +5416,6 @@ class CoolscanScanner:
                     else:
                         cont_lw = max(2, (self.profile.max_x_mud // cont_pitch) & ~1)
                         cont_w_mud = self.profile.max_x_mud
-                        cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
                         cont_line_bytes = cont_lw * 3 * 2
                         chunk_bytes = cont_lw * 64 * 3 * 2
                         line_pitch_mud = cont_pitch + 1
@@ -5449,7 +5465,7 @@ class CoolscanScanner:
                             s_c1 = self.vendor_trigger_c1()
                             s_c1_str = s_c1.summary_ko()
                             if s_c1.is_ok or s_c1.is_busy_warming_up:
-                                self.wait_ready(timeout_s=30.0, poll_interval_s=0.05, cancel_event=cancel_event)
+                                self.wait_ready(timeout_s=b4_init_timeout_s, poll_interval_s=0.05, cancel_event=cancel_event)
                         self._log_debug("scan_strip_overview_b4", {
                             "model": self.profile.model_key,
                             "attempt": cont_attempt,
@@ -5570,6 +5586,7 @@ class CoolscanScanner:
                         buf = bytearray()
                         read_chunks = 0
                         last_read_sense: Optional[SenseInfo] = None
+                        trailer_reached = False
                         t_read0 = time.perf_counter()
                         while len(buf) < total_bytes:
                             if cancel_event is not None and cancel_event.is_set():
@@ -5584,6 +5601,9 @@ class CoolscanScanner:
                             last_read_sense = s_r
                             if d:
                                 buf.extend(d)
+                            if (not s_r.is_ok and self._is_roll_trailer_sense(s_r)) or (len(d) == 0 and len(buf) > 0):
+                                trailer_reached = True
+                                break
                             if not s_r.is_ok or len(d) == 0:
                                 break
                             if progress_cb:
@@ -5597,6 +5617,9 @@ class CoolscanScanner:
                             gw1_info = f"res={gx_res}x{gy_res}, off=({gx_off},{gy_off}), size=({gw_mud}x{gh_mud})"
 
                         self._log_debug("scan_strip_overview_ved97", {
+                            "is_sa30_roll": is_sa30_roll,
+                            "cont_h_mud": cont_h_mud,
+                            "trailer_reached": trailer_reached,
                             "expected_bytes": total_bytes,
                             "received_bytes": len(buf),
                             "mod_1024": len(buf) % 1024,
@@ -5646,6 +5669,7 @@ class CoolscanScanner:
                                 w_mm=full_rgb.shape[1] * cont_pitch * 25.4 / self.profile.mud,
                                 h_mm=full_rgb.shape[0] * line_pitch_mud * 25.4 / self.profile.mud,
                                 elapsed_s=time.perf_counter() - t0,
+                                roll_trailer_reached=bool(trailer_reached),
                             )
                 except InterruptedError:
                     raise
@@ -5676,7 +5700,11 @@ class CoolscanScanner:
                             s_b4_off_str = s_b4_off.summary_ko()
                             s_c1_off = self.vendor_trigger_c1()
                             s_c1_off_str = s_c1_off.summary_ko()
-                            s_post = self.wait_ready(timeout_s=15.0, poll_interval_s=0.05)
+                            s_post = self.wait_ready(
+                                timeout_s=b4_wait_timeout_s,
+                                poll_interval_s=0.05,
+                                cancel_event=None if (cancel_event and cancel_event.is_set()) else cancel_event,
+                            )
                             post_tur_str = s_post.summary_ko()
                         except self.ScannerSenseError as exc:
                             post_tur_str = exc.sense.summary_ko()
@@ -5718,6 +5746,7 @@ class CoolscanScanner:
                 n_slots = max(1, min(self.profile.max_slots, int(np.ceil(total_h_mud / slot_step_mud))))
 
                 rgb_parts: list[np.ndarray] = []
+                slot_trailer_reached = False
                 for ti in range(n_slots):
                     raw_ty_mud = ti * slot_step_mud
                     ty_mud, _, _ = self._encode_transport_origin(raw_ty_mud)
@@ -5752,7 +5781,11 @@ class CoolscanScanner:
                         )
                         rgb_parts.append(t_rgb)
                     except self.ScannerSenseError as exc:
-                        if ti >= 1 and self._is_end_of_film_sense(exc.sense):
+                        if ti >= 1 and (
+                            self._is_end_of_film_sense(exc.sense)
+                            or (is_sa30_roll and self._is_roll_trailer_sense(exc.sense))
+                        ):
+                            slot_trailer_reached = True
                             break
                         raise
 
@@ -5777,6 +5810,7 @@ class CoolscanScanner:
                     w_mm=actual_w_mm,
                     h_mm=actual_h_mm,
                     elapsed_s=time.perf_counter() - t0,
+                    roll_trailer_reached=bool(slot_trailer_reached),
                 )
                 self._last_overview_result = final_res
                 return final_res
@@ -5839,3 +5873,4 @@ class ScanResult:
     dual_exposure_ev: float = 0.0
     dual_exposure_info: Optional[dict] = None
     film_ejected_after_overview: bool = False
+    roll_trailer_reached: bool = False
