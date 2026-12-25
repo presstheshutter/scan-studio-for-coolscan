@@ -506,3 +506,66 @@ def run_batch_frame_with_retry(
                     fatal=False,
                 )
             raise
+
+
+@dataclass
+class RollYTrackResult:
+    """Outcome of one closed-loop roll Y-offset tracking update."""
+
+    updated: bool
+    prev_offset_mm: float
+    new_offset_mm: float
+    implied_offset_mm: Optional[float]
+    delta_mm: float
+    confidence: float
+    reason: str = ""
+
+
+def compute_closed_loop_y_offset_step(
+    current_offset_mm: float,
+    implied_offset_mm: Optional[float],
+    confidence: float,
+    *,
+    alpha: float = 0.85,
+    min_confidence: float = 0.72,
+    max_delta_mm: float = 5.0,
+    max_step_mm: float = 2.5,
+    min_offset_mm: float = -20.0,
+    max_offset_mm: float = 25.0,
+) -> RollYTrackResult:
+    """Compute a guarded damped Y-offset update from a completed frame match."""
+    cur = float(current_offset_mm)
+    conf = float(confidence)
+    if implied_offset_mm is None or conf < float(min_confidence):
+        return RollYTrackResult(
+            updated=False,
+            prev_offset_mm=round(cur, 2),
+            new_offset_mm=round(cur, 2),
+            implied_offset_mm=round(float(implied_offset_mm), 2) if implied_offset_mm is not None else None,
+            delta_mm=0.0,
+            confidence=round(conf, 4),
+            reason="low_confidence",
+        )
+    imp = float(implied_offset_mm)
+    delta_mm = imp - cur
+    if abs(delta_mm) > float(max_delta_mm):
+        return RollYTrackResult(
+            updated=False,
+            prev_offset_mm=round(cur, 2),
+            new_offset_mm=round(cur, 2),
+            implied_offset_mm=round(imp, 2),
+            delta_mm=round(delta_mm, 3),
+            confidence=round(conf, 4),
+            reason="outlier_delta",
+        )
+    step = max(-float(max_step_mm), min(float(max_step_mm), float(alpha) * delta_mm))
+    new_offset = round(max(float(min_offset_mm), min(float(max_offset_mm), cur + step)), 2)
+    return RollYTrackResult(
+        updated=True,
+        prev_offset_mm=round(cur, 2),
+        new_offset_mm=new_offset,
+        implied_offset_mm=round(imp, 2),
+        delta_mm=round(delta_mm, 3),
+        confidence=round(conf, 4),
+        reason="ok",
+    )

@@ -721,6 +721,40 @@ class ScanWorker(QThread):
                 opt_scan_kw = _filter_supported_kwargs(self.scanner.scan_window, opt_scan_kw)
                 smart_recovery = bool(self.scan_cfg.get("smart_recovery", False))
 
+                roll_y_track = bool(
+                    getattr(self.scanner, "supports_roll_sections", False)
+                    and getattr(self.scanner, "_last_overview_result", None) is not None
+                    and hasattr(self.scanner, "track_roll_y_offset_from_scan")
+                )
+                live_y_offset: Optional[float] = (
+                    float(self.scanner.get_y_offset_mm())
+                    if (roll_y_track and hasattr(self.scanner, "get_y_offset_mm"))
+                    else None
+                )
+                if (
+                    roll_y_track
+                    and live_y_offset is not None
+                    and self.frames
+                    and float(self.frames[0].y_mm) >= 180.0
+                    and dpi >= 800
+                    and float(self.frames[0].length_mm) <= float(getattr(self.scanner, "max_single_pass_mm", 37.84)) + 0.1
+                    and hasattr(self.scanner, "probe_local_y_offset_at")
+                ):
+                    first_box = self.frames[0]
+                    self._emit_prog(0.0, f"[F{first_box.index}] 롤 중간 시작 위치 사전 Y보정 프로브 실행 중...")
+                    pre_trk = self.scanner.probe_local_y_offset_at(
+                        float(first_box.y_mm),
+                        live_y_offset,
+                        cancel_event=self.cancel_event,
+                    )
+                    if pre_trk.updated:
+                        live_y_offset = float(pre_trk.new_offset_mm)
+                        self._emit_prog(
+                            0.0,
+                            f"[실시간 Y추적] F{first_box.index} 중간 시작 보정 "
+                            f"({pre_trk.prev_offset_mm:+.2f} → {live_y_offset:+.2f} mm, 신뢰도 {pre_trk.confidence:.2f})",
+                        )
+
                 for i, box in enumerate(self.frames):
                     if not self._pause_event.is_set():
                         self._emit_prog(
@@ -745,7 +779,11 @@ class ScanWorker(QThread):
                         b: FrameBox = box,
                         do_af: bool = cut_af,
                         cb: Callable[[float, str], None] = sub_cb,
+                        y_off: Optional[float] = live_y_offset,
                     ) -> ScanResult:
+                        call_kw = dict(opt_scan_kw)
+                        if y_off is not None:
+                            call_kw["y_offset_mm"] = y_off
                         return self.scanner.scan_window(
                             x_mm=b.x_mm,
                             y_mm=b.y_mm,
@@ -762,7 +800,7 @@ class ScanWorker(QThread):
                             dual_exposure_ev=dual_exposure_ev,
                             cancel_event=self.cancel_event,
                             progress_cb=cb,
-                            **opt_scan_kw,
+                            **call_kw,
                         )
 
                     if smart_recovery:
@@ -809,6 +847,20 @@ class ScanWorker(QThread):
                             (i + 1) / max(1, total),
                             f"[F{box.index}] 스캐너 이송 한계({limit_lbl}) 초과 — 끝 {box.length_mm - res.h_mm:.1f} mm는 물리적으로 스캔 불가",
                         )
+                    if roll_y_track and live_y_offset is not None and int(getattr(res, "tile_count", 1) or 1) == 1:
+                        trk = self.scanner.track_roll_y_offset_from_scan(
+                            res,
+                            req_y_mm=float(box.y_mm),
+                            current_offset_mm=live_y_offset,
+                        )
+                        if trk.updated:
+                            live_y_offset = float(trk.new_offset_mm)
+                            if abs(trk.new_offset_mm - trk.prev_offset_mm) >= 0.15:
+                                self._emit_prog(
+                                    (i + 1) / max(1, total),
+                                    f"[실시간 Y추적] F{box.index} 편차 {trk.delta_mm:+.2f} mm "
+                                    f"(신뢰도 {trk.confidence:.2f}) → 다음 컷 Y보정 {live_y_offset:+.2f} mm",
+                                )
                     self.scanned_success_count += 1
                     self.frameScanned.emit(box.index, res, float(box.length_mm))
 

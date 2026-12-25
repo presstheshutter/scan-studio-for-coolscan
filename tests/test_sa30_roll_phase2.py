@@ -637,6 +637,120 @@ class TestSA30RollPhase2(unittest.TestCase):
                 f"F{i+1} center {pred_c:.2f} mm drifted from true {true_centers[i]:.2f} mm",
             )
 
+    def test_closed_loop_y_offset_step_guards_and_live_drift_replay(self) -> None:
+        from coolscan.roll_scan import compute_closed_loop_y_offset_step
+
+        # Low confidence or outlier delta must NOT update offset
+        low = compute_closed_loop_y_offset_step(5.34, 4.00, 0.55)
+        self.assertFalse(low.updated)
+        self.assertAlmostEqual(low.new_offset_mm, 5.34, places=2)
+        self.assertEqual(low.reason, "low_confidence")
+
+        out = compute_closed_loop_y_offset_step(5.34, 12.50, 0.92)
+        self.assertFalse(out.updated)
+        self.assertAlmostEqual(out.new_offset_mm, 5.34, places=2)
+        self.assertEqual(out.reason, "outlier_delta")
+
+        # Per-step clamp to max_step_mm=2.5
+        clamped = compute_closed_loop_y_offset_step(5.34, 1.34, 0.90, alpha=0.85, max_step_mm=2.5)
+        self.assertTrue(clamped.updated)
+        self.assertAlmostEqual(clamped.new_offset_mm, 2.84, places=2)
+
+        # Replay exact real LS-4000 ED + SA-30 F01..F23 cumulative roller-slip curve
+        true_drift = [
+            0.24, -0.11, -0.14, 0.11, -0.04, 0.06, -0.13,
+            -0.61, -0.90, -0.77, -0.82, -1.06, -1.04, -1.43,
+            -1.43, -1.68, -1.79, -1.99, -2.43, -2.28, -2.66,
+            -2.72, -2.82,
+        ]
+        baseline = 5.34
+        live = baseline
+        residuals: list[float] = []
+        for d in true_drift:
+            implied = baseline + d
+            residuals.append(implied - live)
+            trk = compute_closed_loop_y_offset_step(live, implied, 0.85, alpha=0.85)
+            self.assertTrue(trk.updated)
+            live = trk.new_offset_mm
+        self.assertLessEqual(max(abs(r) for r in residuals), 0.55)
+        self.assertLessEqual(abs(residuals[-1]), 0.20)
+
+    def test_scan_worker_closed_loop_y_tracking_and_mid_roll_pre_probe(self) -> None:
+        from coolscan.roll_scan import RollYTrackResult
+
+        class _TrackingScanner:
+            supports_roll_sections = True
+            max_single_pass_mm = 37.84
+
+            def __init__(self, base_offset: float = 5.34) -> None:
+                self._last_overview_result = object()
+                self._base_offset = base_offset
+                self.pre_probes: list[tuple[float, float]] = []
+                self.seen_offsets: list[float] = []
+
+            def get_y_offset_mm(self) -> float:
+                return self._base_offset
+
+            def display_adapter_name(self) -> str:
+                return "SA-30"
+
+            def set_y_offset_mm(self, _v: float) -> None:
+                raise AssertionError("Closed-loop tracking must not permanently mutate scanner baseline")
+
+            def probe_local_y_offset_at(self, req_y_mm: float, current_offset_mm: float, **_kw) -> RollYTrackResult:
+                self.pre_probes.append((req_y_mm, current_offset_mm))
+                return RollYTrackResult(True, current_offset_mm, 3.34, 3.34, -2.0, 0.88, "ok")
+
+            def scan_window(self, y_mm: float, y_offset_mm: float = 0.0, **_kw) -> ScanResult:
+                self.seen_offsets.append(float(y_offset_mm))
+                return ScanResult(
+                    rgb=np.full((24, 36, 3), 24000, dtype=np.uint16),
+                    ir=None,
+                    dpi=4000,
+                    bit_depth=14,
+                    width_px=36,
+                    height_px=24,
+                    x_mm=0.0,
+                    y_mm=y_mm + y_offset_mm,
+                    w_mm=25.06,
+                    h_mm=37.84,
+                )
+
+            def track_roll_y_offset_from_scan(self, _res: ScanResult, req_y_mm: float, current_offset_mm: float, **_kw) -> RollYTrackResult:
+                return RollYTrackResult(True, current_offset_mm, round(current_offset_mm - 0.5, 2), current_offset_mm - 0.5, -0.5, 0.86, "ok")
+
+        # Case 1: Starting from F01 (y=2.0) -> NO pre-probe, sequential closed-loop updates applied
+        sc1 = _TrackingScanner(base_offset=5.34)
+        w1 = ScanWorker(
+            sc1,
+            "scan_frames",
+            frames=[
+                FrameBox(index=1, y_mm=2.0, length_mm=37.84, x_mm=0.0, height_mm=25.06, enabled=True),
+                FrameBox(index=2, y_mm=40.0, length_mm=37.84, x_mm=0.0, height_mm=25.06, enabled=True),
+            ],
+            scan_cfg={"dpi": 4000, "bit_depth": 14, "include_ir": False},
+        )
+        w1.run()
+        self.assertEqual(sc1.pre_probes, [])
+        self.assertEqual(sc1.seen_offsets, [5.34, 4.84])
+        self.assertEqual(sc1.get_y_offset_mm(), 5.34)
+
+        # Case 2: Resuming mid-roll (F15, y=540.0, 4000 DPI) -> runs 1 local pre-probe, locks immediately
+        sc2 = _TrackingScanner(base_offset=5.34)
+        w2 = ScanWorker(
+            sc2,
+            "scan_frames",
+            frames=[
+                FrameBox(index=15, y_mm=540.0, length_mm=37.84, x_mm=0.0, height_mm=25.06, enabled=True),
+                FrameBox(index=16, y_mm=578.0, length_mm=37.84, x_mm=0.0, height_mm=25.06, enabled=True),
+            ],
+            scan_cfg={"dpi": 4000, "bit_depth": 14, "include_ir": False},
+        )
+        w2.run()
+        self.assertEqual(sc2.pre_probes, [(540.0, 5.34)])
+        self.assertEqual(sc2.seen_offsets, [3.34, 2.84])
+        self.assertEqual(sc2.get_y_offset_mm(), 5.34)
+
 
 if __name__ == "__main__":
     unittest.main()
