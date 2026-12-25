@@ -149,6 +149,14 @@ class SimulatedCoolscanScanner:
         return self._adapter_model in ("MA-21", "Mount")
 
     @property
+    def is_sa30_adapter(self) -> bool:
+        return self._adapter_model.upper() == "SA-30"
+
+    @property
+    def is_strip_feeder_adapter(self) -> bool:
+        return self._adapter_model.upper() in ("SA-21", "SA-30")
+
+    @property
     def max_x_mm(self) -> float:
         return self.MAX_X_MM
 

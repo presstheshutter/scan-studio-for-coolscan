@@ -726,9 +726,17 @@ class ScanWorker(QThread):
                     if cut_af and af_mode == "once_per_holder":
                         af_pending = False
                     if float(res.h_mm) < float(box.length_mm) - (2.5 if getattr(res, "tile_count", 1) > 1 else 0.5):
+                        limit_lbl = (
+                            f"약 {float(getattr(self.scanner, 'strip_length_mm', 227.0)):.0f} mm"
+                            if (
+                                getattr(self.scanner, "is_sa30_adapter", False)
+                                or getattr(getattr(self.scanner, "profile", None), "model_key", "") == "LS-9000"
+                            )
+                            else "약 227 mm"
+                        )
                         self._emit_prog(
                             (i + 1) / max(1, total),
-                            f"[F{box.index}] 스캐너 이송 한계(약 227 mm) 초과 — 끝 {box.length_mm - res.h_mm:.1f} mm는 물리적으로 스캔 불가",
+                            f"[F{box.index}] 스캐너 이송 한계({limit_lbl}) 초과 — 끝 {box.length_mm - res.h_mm:.1f} mm는 물리적으로 스캔 불가",
                         )
                     self.scanned_success_count += 1
                     self.frameScanned.emit(box.index, res, float(box.length_mm))
@@ -3227,6 +3235,14 @@ class CoolscanMainWindow(QMainWindow):
         mode_txt = "시뮬레이션" if self._simulation_mode else "연결됨"
         dot_color = "#22c55e" if ready_sense.is_ok else "#f59e0b"
         detail = ready_sense.summary_ko() if not ready_sense.is_ok else "필름 준비됨"
+        if str(adapter_model or "").strip().upper() == "SA-30":
+            max_slots = int(getattr(getattr(self._active_scanner(), "profile", None), "max_slots", 40) or 40)
+            self._set_status_indicator(
+                f"{mode_txt} · SA-30 ({max_slots}컷) · {film_txt}",
+                dot_color,
+                f"{product} · SA-30 (36Strip · 최대 {max_slots}컷) ({detail})",
+            )
+            return
         self._set_status_indicator(
             f"{mode_txt} · {film_txt}",
             dot_color,
@@ -3413,11 +3429,19 @@ class CoolscanMainWindow(QMainWindow):
         if hasattr(self, "_chk_safe_slot_preview"):
             self._chk_safe_slot_preview.setVisible(not is_ls9000)
         if hasattr(self, "_btn_scan_strip"):
-            self._btn_scan_strip.setText(
-                "홀더 전체 프리뷰 스캔 (LS-9000)" if is_ls9000 else "통스트립 프리뷰 스캔 (100 DPI)"
-            )
+            if is_ls9000:
+                self._btn_scan_strip.setText("홀더 전체 프리뷰 스캔 (LS-9000)")
+            elif self._is_sa30_adapter():
+                self._btn_scan_strip.setText("롤 프리뷰 스캔 (SA-30)")
+            else:
+                self._btn_scan_strip.setText("통스트립 프리뷰 스캔 (100 DPI)")
         if hasattr(self, "_btn_diag"):
-            self._btn_diag.setText("홀더/장치 진단" if is_ls9000 else "SA-21 진단")
+            if is_ls9000:
+                self._btn_diag.setText("홀더/장치 진단")
+            elif self._is_sa30_adapter():
+                self._btn_diag.setText("SA-30 진단")
+            else:
+                self._btn_diag.setText("SA-21 진단")
         self._update_scan_speed_ui()
         self._update_window_title()
         if not is_ls9000:
@@ -3455,6 +3479,11 @@ class CoolscanMainWindow(QMainWindow):
             return True
         return bool(getattr(self._active_scanner(), "is_single_slide_adapter", False))
 
+    def _is_sa30_adapter(self) -> bool:
+        if str(self._connected_adapter or "").strip().upper() == "SA-30":
+            return True
+        return bool(getattr(self._active_scanner(), "is_sa30_adapter", False))
+
     def _apply_ma21_single_slide_preset(self) -> None:
         """MA-21 단일 슬라이드 마운트 캐비티(37.84×25.06mm) 중앙에 36.0×24.0mm 1컷을 배치합니다."""
         single_max = self._max_single_pass_mm()
@@ -3485,12 +3514,14 @@ class CoolscanMainWindow(QMainWindow):
             if is_ma21:
                 self._btn_scan_strip.setText("슬라이드 프리뷰 스캔")
             elif not is_ls9000:
-                self._btn_scan_strip.setText("통스트립 프리뷰 스캔 (100 DPI)")
+                self._btn_scan_strip.setText(
+                    "롤 프리뷰 스캔 (SA-30)" if self._is_sa30_adapter() else "통스트립 프리뷰 스캔 (100 DPI)"
+                )
         if hasattr(self, "_btn_diag"):
             if is_ma21:
                 self._btn_diag.setText("MA-21 진단")
             elif not is_ls9000:
-                self._btn_diag.setText("SA-21 진단")
+                self._btn_diag.setText("SA-30 진단" if self._is_sa30_adapter() else "SA-21 진단")
         if hasattr(self, "_btn_eject"):
             self._btn_eject.setVisible(not is_ma21)
             if is_ma21:
@@ -3857,7 +3888,13 @@ class CoolscanMainWindow(QMainWindow):
         is_ls9000 = self._scanner_model_key(self._active_scanner()) == "LS-9000"
         adapter_lbl = self._active_adapter_label()
         if self._is_panorama_mode_enabled():
-            range_desc = f"{adapter_lbl} 홀더 범위 내" if is_ls9000 else "SA-21 6슬롯 범위 내"
+            if is_ls9000:
+                range_desc = f"{adapter_lbl} 홀더 범위 내"
+            elif self._is_sa30_adapter():
+                max_slots = int(getattr(getattr(self._active_scanner(), "profile", None), "max_slots", 40) or 40)
+                range_desc = f"SA-30 {max_slots}슬롯 범위 내"
+            else:
+                range_desc = "SA-21 6슬롯 범위 내"
             QMessageBox.warning(
                 self,
                 "파노라마 길이 제한",

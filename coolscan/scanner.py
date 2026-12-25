@@ -76,6 +76,22 @@ ADAPTER_MAP = {
 }
 
 
+def _match_adapter_code(tail: str, pdata: bytes, allow_substring: bool = True) -> str:
+    """Match VPD adapter string preferring longest exact/prefix keys so '36Strip' wins over '6Strip'."""
+    keys = sorted((k for k in ADAPTER_MAP if k != "SL-1"), key=lambda k: (-len(k), k))
+    for key in keys:
+        if tail == key:
+            return key
+    for key in keys:
+        if tail.startswith(key):
+            return key
+    if allow_substring:
+        for key in keys:
+            if key.encode("ascii") in pdata:
+                return key
+    return ""
+
+
 def _decode_ls9000_holder(page_code: Optional[int], raw_text: str) -> tuple[str, str]:
     """Map LS-9000 holder VPD (0x10..0x1F) string and page code to canonical Nikon holder model."""
     text = (raw_text or "").strip()
@@ -514,6 +530,14 @@ class AdapterInfo:
         return self.model == "SA-21"
 
     @property
+    def is_sa30(self) -> bool:
+        return self.model == "SA-30"
+
+    @property
+    def is_strip_feeder(self) -> bool:
+        return self.model in ("SA-21", "SA-30")
+
+    @property
     def is_present(self) -> bool:
         return self.model not in ("NONE", "UNKNOWN", "")
 
@@ -611,6 +635,22 @@ class CoolscanScanner:
         return self._adapter.model == "MA-21" or self._adapter.raw_code == "Mount"
 
     @property
+    def is_sa30_adapter(self) -> bool:
+        """Return True when SA-30 36-frame roll film adapter ('36Strip') is attached."""
+        if self.profile.model_key == "LS-9000" or self._adapter is None:
+            return False
+        return self._adapter.model == "SA-30" or self._adapter.raw_code == "36Strip"
+
+    @property
+    def is_strip_feeder_adapter(self) -> bool:
+        """Return True for SA-21 or SA-30 motorized 35mm strip/roll feeders."""
+        if self.profile.model_key == "LS-9000" or self.is_single_slide_adapter:
+            return False
+        if self._adapter is None:
+            return True
+        return self._adapter.is_strip_feeder
+
+    @property
     def max_panorama_mm(self) -> float:
         if self.is_single_slide_adapter:
             return self.max_single_pass_mm
@@ -670,10 +710,13 @@ class CoolscanScanner:
 
     @property
     def strip_length_mm(self) -> float:
-        """Usable strip/holder length along feed axis (MA-21 single slide; 232mm for SA-21; holder-specific for LS-9000)."""
+        """Usable strip/holder length along feed axis (MA-21 single slide; 232mm for SA-21; dynamic for SA-30; holder-specific for LS-9000)."""
         if self.is_single_slide_adapter:
             return self.max_single_pass_mm
         if self.profile.model_key != "LS-9000":
+            if self.is_sa30_adapter or int(self.profile.max_slots) > 6:
+                slots = max(6, int(self.profile.max_slots))
+                return round(slots * self.profile.slot_pitch_mud * 25.4 / max(1, self.profile.mud), 2)
             return 232.0
         max_y_mm = round(self._max_y_span_mud() * 25.4 / max(1, self.profile.mud), 2)
         holder = self._adapter.model if self._adapter is not None else ""
@@ -966,6 +1009,7 @@ class CoolscanScanner:
                 supported.append(p)
 
         detected_code = ""
+        vpd01_matched = False
         loader_model = ""
         holder_pages: dict[int, str] = {}
         for p in supported:
@@ -980,12 +1024,15 @@ class CoolscanScanner:
                         loader_model = "SL-1"
                     if 0x10 <= p <= 0x1F:
                         holder_pages[p] = tail
-                    for key in ADAPTER_MAP:
-                        if key == "SL-1":
-                            continue
-                        if tail.startswith(key) or key.encode("ascii") in pdata:
-                            detected_code = key
-                            break
+                    if p == 0x01:
+                        m = _match_adapter_code(tail, pdata, allow_substring=True)
+                        if m:
+                            detected_code = m
+                            vpd01_matched = True
+                    elif not vpd01_matched and (p == 0xC0 or not detected_code):
+                        m = _match_adapter_code(tail, pdata, allow_substring=(p == 0xC0))
+                        if m:
+                            detected_code = m
 
         if self.profile.model_key == "LS-9000" or loader_model == "SL-1" or holder_pages:
             preferred_page: Optional[int] = None
@@ -1037,6 +1084,12 @@ class CoolscanScanner:
             vpd_pages=pages,
         )
         self._adapter = info
+        c1_data = pages.get(0xC1, b"")
+        if len(c1_data) > 74 and 1 <= c1_data[74] <= 40:
+            if info.is_sa30 or info.is_sa21:
+                self.profile.max_slots = int(c1_data[74])
+        elif info.is_sa30 and self.profile.max_slots <= 6:
+            self.profile.max_slots = 40
         return info
 
     def _ensure_profile(self) -> ScannerProfile:
