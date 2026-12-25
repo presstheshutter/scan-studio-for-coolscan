@@ -189,6 +189,8 @@ class TestSA30UxPhase3(unittest.TestCase):
             win._on_strip_ready(ov)
             self.assertEqual(win._strip_view_stack.currentIndex(), 1)
             self.assertEqual(win._contact_sheet.tile_count(), 36)
+            self.assertGreaterEqual(win._strip_canvas.frames[0].length_mm, 37.5)
+            self.assertLessEqual(win._strip_canvas.frames[0].length_mm, 37.84)
             self.assertEqual(win._btn_toggle_contact_sheet.text(), "스트립 뷰")
             self.assertLessEqual(win.minimumSizeHint().width(), 1340)
 
@@ -292,6 +294,38 @@ class TestSA30UxPhase3(unittest.TestCase):
                 )
             finally:
                 win.close()
+
+    def test_contact_sheet_responsive_columns_on_resize(self) -> None:
+        sheet = RollContactSheetWidget()
+        try:
+            overview = np.full((60, 700, 3), 120, dtype=np.uint8)
+            boxes = [
+                FrameBox(index=i + 1, y_mm=2.0 + i * 38.0, length_mm=37.84, x_mm=0.0, height_mm=24.0, enabled=True)
+                for i in range(18)
+            ]
+            sheet.set_overview_image(overview, strip_length_mm=700.0, strip_height_mm=25.06)
+            sheet.set_frames(boxes, selected_idx=0, scanned_indices={1}, failed_reasons={2: "busy"})
+            sheet._tiles[3]._chk.setChecked(False)
+            sheet.show()
+
+            for width, expected_check in (
+                (640, lambda c: c == 4),
+                (920, lambda c: c == 6),
+                (1400, lambda c: c >= 9),
+            ):
+                sheet.resize(width, 400)
+                QApplication.processEvents()
+                cols = sheet.column_count()
+                self.assertTrue(expected_check(cols), f"width={width} -> cols={cols}")
+
+            # Reflow must preserve tile count, statuses, and checkboxes without recreating widgets
+            self.assertEqual(sheet.tile_count(), 18)
+            self.assertEqual(sheet._tile_by_frame_index[1].status(), "done")
+            self.assertEqual(sheet._tile_by_frame_index[2].status(), "failed")
+            self.assertFalse(sheet._tiles[3].is_checked())
+        finally:
+            sheet.close()
+            sheet.deleteLater()
 
 
 if __name__ == "__main__":

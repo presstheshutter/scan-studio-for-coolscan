@@ -861,6 +861,14 @@ class CoolscanScanner:
             return float(self.LS5000_Y_SCALE)
         return 1.0
 
+    def set_roll_y_scale(self, scale: Optional[float]) -> None:
+        if scale is None:
+            self._roll_y_scale = None
+            return
+        val = float(scale)
+        if 0.96 <= val <= 1.05:
+            self._roll_y_scale = val
+
     @property
     def supports_multisampling(self) -> bool:
         return bool(self.profile.supports_multisampling)
@@ -4595,6 +4603,7 @@ class CoolscanScanner:
         overview_result: "ScanResult",
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
+        calibrate_roll_scale: bool = True,
     ) -> tuple[Optional[float], float, int]:
         """Run a fast single-pass scan_kind=0x01 probe and calibrate Y offset against the overview."""
         if self.is_single_slide_adapter:
@@ -4731,7 +4740,12 @@ class CoolscanScanner:
             })
             if measured is not None:
                 self.set_y_offset_mm(measured)
-                if self.supports_roll_sections and self.roll_base_mm <= 0.0 and matched_y_mm is not None:
+                if (
+                    calibrate_roll_scale
+                    and self.supports_roll_sections
+                    and self.roll_base_mm <= 0.0
+                    and matched_y_mm is not None
+                ):
                     refined = self._calibrate_roll_y_scale(
                         overview_result,
                         lead_mm=lead_mm,
@@ -4881,6 +4895,170 @@ class CoolscanScanner:
         details["new_offset_mm"] = f"{new_offset:+.2f}"
         self._log_debug("calibrate_roll_y_scale", details)
         return new_offset, float(far_y)
+
+    def track_roll_y_offset_from_scan(
+        self,
+        scan_result: "ScanResult",
+        req_y_mm: float,
+        current_offset_mm: float,
+        *,
+        alpha: float = 0.85,
+    ):
+        """Estimate live roll roller-slip drift against the cached overview with zero extra transport."""
+        from .roll_scan import RollYTrackResult, compute_closed_loop_y_offset_step
+
+        ov = self._last_overview_result
+        cur = float(current_offset_mm)
+        if (
+            ov is None
+            or ov.rgb is None
+            or ov.rgb.size == 0
+            or self.is_single_slide_adapter
+            or self.profile.model_key == "LS-9000"
+            or int(getattr(scan_result, "tile_count", 1) or 1) != 1
+            or scan_result.rgb is None
+            or scan_result.rgb.size == 0
+        ):
+            return RollYTrackResult(
+                updated=False,
+                prev_offset_mm=round(cur, 2),
+                new_offset_mm=round(cur, 2),
+                implied_offset_mm=None,
+                delta_mm=0.0,
+                confidence=0.0,
+                reason="ineligible",
+            )
+
+        rgb = scan_result.rgb
+        if rgb.shape[0] > 400:
+            target_h = 300
+            target_w = max(16, int(round(rgb.shape[1] * (float(target_h) / float(rgb.shape[0])))))
+            probe_small = cv2.resize(rgb, (target_w, target_h), interpolation=cv2.INTER_AREA)
+        else:
+            probe_small = rgb
+
+        luma = _rgb_to_luma_01(probe_small)
+        if float(np.std(luma)) < 0.015:
+            trk = RollYTrackResult(
+                updated=False,
+                prev_offset_mm=round(cur, 2),
+                new_offset_mm=round(cur, 2),
+                implied_offset_mm=None,
+                delta_mm=0.0,
+                confidence=0.0,
+                reason="low_texture",
+            )
+            self._log_debug("roll_closed_loop_y_track", {
+                "model": self.profile.model_key,
+                "req_y_mm": f"{float(req_y_mm):.2f}",
+                "hw_y_mm": f"{float(scan_result.y_mm):.2f}",
+                "prev_offset_mm": f"{cur:+.2f}",
+                "updated": False,
+                "reason": "low_texture",
+            })
+            return trk
+
+        imp_off, conf = estimate_y_offset_from_probe(
+            overview_rgb=ov.rgb,
+            overview_h_mm=float(ov.h_mm),
+            probe_rgb=probe_small,
+            probe_h_mm=float(scan_result.h_mm),
+            probe_hw_y_mm=float(scan_result.y_mm),
+            probe_req_y_mm=float(req_y_mm),
+            y_scale=self.y_scale(),
+            search_margin_mm=10.0,
+            min_confidence=0.72,
+            overview_lead_mm=float(self._overview_lead_mm),
+        )
+        trk = compute_closed_loop_y_offset_step(
+            current_offset_mm=cur,
+            implied_offset_mm=imp_off,
+            confidence=conf,
+            alpha=alpha,
+        )
+        self._log_debug("roll_closed_loop_y_track", {
+            "model": self.profile.model_key,
+            "req_y_mm": f"{float(req_y_mm):.2f}",
+            "hw_y_mm": f"{float(scan_result.y_mm):.2f}",
+            "prev_offset_mm": f"{trk.prev_offset_mm:+.2f}",
+            "implied_offset_mm": f"{trk.implied_offset_mm:+.2f}" if trk.implied_offset_mm is not None else "None",
+            "delta_mm": f"{trk.delta_mm:+.3f}",
+            "new_offset_mm": f"{trk.new_offset_mm:+.2f}",
+            "conf": f"{trk.confidence:.4f}",
+            "updated": trk.updated,
+            "reason": trk.reason,
+        })
+        return trk
+
+    def probe_local_y_offset_at(
+        self,
+        req_y_mm: float,
+        current_offset_mm: float,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+    ):
+        """Run one fast low-res local probe to lock Y offset when starting mid-roll (>= 180 mm)."""
+        from .roll_scan import RollYTrackResult
+
+        cur = float(current_offset_mm)
+        if (
+            self._last_overview_result is None
+            or not self.supports_roll_sections
+            or self.is_single_slide_adapter
+            or self.profile.model_key == "LS-9000"
+        ):
+            return RollYTrackResult(
+                updated=False,
+                prev_offset_mm=round(cur, 2),
+                new_offset_mm=round(cur, 2),
+                implied_offset_mm=None,
+                delta_mm=0.0,
+                confidence=0.0,
+                reason="ineligible",
+            )
+        probe_dpi = int(getattr(self.profile, "probe_dpi", 200) or 200)
+        try:
+            probe_res = self.scan_window(
+                x_mm=0.0,
+                y_mm=float(req_y_mm),
+                w_mm=self.max_x_mm,
+                h_mm=float(self.max_single_pass_mm),
+                dpi=probe_dpi,
+                bit_depth=14,
+                include_ir=False,
+                autofocus_first=False,
+                multisampling=1,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+                skip_ae=True,
+                y_offset_mm=cur,
+            )
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            self._log_debug("roll_closed_loop_y_track", {
+                "model": self.profile.model_key,
+                "req_y_mm": f"{float(req_y_mm):.2f}",
+                "prev_offset_mm": f"{cur:+.2f}",
+                "updated": False,
+                "reason": repr(exc),
+            })
+            return RollYTrackResult(
+                updated=False,
+                prev_offset_mm=round(cur, 2),
+                new_offset_mm=round(cur, 2),
+                implied_offset_mm=None,
+                delta_mm=0.0,
+                confidence=0.0,
+                reason=repr(exc),
+            )
+        return self.track_roll_y_offset_from_scan(
+            probe_res,
+            req_y_mm=float(req_y_mm),
+            current_offset_mm=cur,
+            alpha=1.0,
+        )
 
     def _prepend_overview_leading_edge(
         self,

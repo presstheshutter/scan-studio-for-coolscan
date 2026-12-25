@@ -60,7 +60,7 @@ def detect_roll_frames(
     *,
     film_type: str = "color_negative",
     base_pitch_mm: float = 38.0,
-    frame_length_mm: float = 36.0,
+    frame_length_mm: float = 37.84,
     max_frames: int = 40,
     locked_calibration: Optional[dict[str, Any]] = None,
     positive_preview_u8: Optional[np.ndarray] = None,
@@ -152,9 +152,13 @@ def detect_roll_frames(
             trailing_dark = (raw_mean < 0.03) & (raw_std < 0.02)
             empty_col[last_non_empty + 1 :] |= trailing_dark[last_non_empty + 1 :]
     else:
-        empty_col = ((raw_mean < 0.03) | (raw_mean > 0.97)) & (raw_std < 0.02)
-        non_empty_idx = np.where(~empty_col)[0]
+        open_lamp = (raw_mean > 0.97) & (raw_std < 0.02)
+        flat_zero = (raw_mean < 0.015) & (raw_std < 0.01)
+        non_empty_idx = np.where(~open_lamp & ~flat_zero)[0]
         last_non_empty = int(non_empty_idx[-1]) if len(non_empty_idx) > 0 else w - 1
+        empty_col = open_lamp.copy()
+        if last_non_empty + 1 < w:
+            empty_col[last_non_empty + 1 :] = True
 
     raw_film_end_mm = (last_non_empty + 1) / max(1e-6, px_per_mm)
     film_end_mm = max(min(strip_len, 36.0), min(strip_len, float(raw_film_end_mm)))
@@ -235,14 +239,15 @@ def detect_roll_frames(
         max(4.0, film_end_mm - min(float(frame_length_mm), bp)),
     )
 
-    # Stage 1: coarse search
+    # Stage 1: coarse search (0.08 mm pitch step prevents aliasing across 36~40 frames;
+    # 0.60 mm start step keeps runtime well under 1.0 s while staying inside the ~2 mm gap)
     coarse_score = -1e9
     coarse_start = 0.0
     coarse_pitch = bp
-    p_lo = max(15.0, bp - 1.5)
-    p_hi = min(60.0, bp + 1.5)
-    for pitch in np.arange(p_lo, p_hi + 1e-6, 0.20):
-        for start in np.arange(0.0, max_start_search + 1e-6, 0.40):
+    p_lo = max(15.0, bp - 1.8)
+    p_hi = min(60.0, bp + 1.8)
+    for pitch in np.arange(p_lo, p_hi + 1e-6, 0.08):
+        for start in np.arange(0.0, max_start_search + 1e-6, 0.60):
             sc, _ = _eval_grid(float(start), float(pitch))
             if sc > coarse_score:
                 coarse_score = sc
@@ -253,12 +258,12 @@ def detect_roll_frames(
     best_score = coarse_score
     best_start = coarse_start
     best_pitch = coarse_pitch
-    fp_lo = max(15.0, coarse_pitch - 0.24)
-    fp_hi = min(60.0, coarse_pitch + 0.24)
-    fs_lo = max(0.0, coarse_start - 0.60)
-    fs_hi = min(max_start_search, coarse_start + 0.60)
-    for pitch in np.arange(fp_lo, fp_hi + 1e-6, 0.02):
-        for start in np.arange(fs_lo, fs_hi + 1e-6, 0.10):
+    fp_lo = max(15.0, coarse_pitch - 0.12)
+    fp_hi = min(60.0, coarse_pitch + 0.12)
+    fs_lo = max(0.0, coarse_start - 0.80)
+    fs_hi = min(max_start_search, coarse_start + 0.80)
+    for pitch in np.arange(fp_lo, fp_hi + 1e-6, 0.01):
+        for start in np.arange(fs_lo, fs_hi + 1e-6, 0.08):
             sc, _ = _eval_grid(float(start), float(pitch))
             if sc > best_score:
                 best_score = sc
@@ -270,12 +275,55 @@ def detect_roll_frames(
         if float(frame_length_mm) > best_pitch - 0.15
         else round(float(frame_length_mm), 2)
     )
-    box_pad_mm = max(0.0, 0.5 * (best_pitch - eff_flen))
     margin_mm = 2.5 if best_pitch >= 28.0 else 1.5
+
+    # Guarded local per-frame gap snapping to absorb real camera mechanical jitter
+    k_px = max(3, int(round(1.2 * px_per_mm)) | 1)
+    kernel = np.ones(k_px, dtype=np.float32) / float(k_px)
+    gap_smooth = np.convolve(gap_score, kernel, mode="same")
+    snapped_gaps: dict[int, float] = {}
+    for k_idx in range(eff_max_frames + 1):
+        pred_g = best_start + k_idx * best_pitch
+        if pred_g > film_end_mm + 2.0:
+            break
+        s0 = max(0, int(round((pred_g - 2.0) * px_per_mm)))
+        s1 = min(w, int(round((pred_g + 2.0) * px_per_mm)))
+        if s1 - s0 < 2:
+            continue
+        seg = gap_smooth[s0:s1]
+        pk_val = float(seg.max())
+        # Center of flat peak plateau avoids left-edge bias from argmax on clear gaps
+        plateau = np.where(seg >= pk_val - 0.02)[0]
+        pk_local = float(plateau.mean()) if len(plateau) > 0 else float(np.argmax(seg))
+        pk_mm = (s0 + pk_local) / max(1e-6, px_per_mm)
+        ref_slices: list[np.ndarray] = []
+        l0 = max(0, int(round((pred_g - 12.0) * px_per_mm)))
+        l1 = max(0, int(round((pred_g - 3.0) * px_per_mm)))
+        if l1 - l0 >= 2:
+            ref_slices.append(gap_smooth[l0:l1])
+        r0 = min(w, int(round((pred_g + 3.0) * px_per_mm)))
+        r1 = min(w, int(round((pred_g + 12.0) * px_per_mm)))
+        if r1 - r0 >= 2:
+            ref_slices.append(gap_smooth[r0:r1])
+        med_val = float(np.median(np.concatenate(ref_slices))) if ref_slices else 0.0
+        if pk_val >= 0.35 and (pk_val - med_val) >= 0.18:
+            snapped_gaps[k_idx] = pk_mm
 
     candidates: list[tuple[RollFrameCandidate, float]] = []
     for i in range(eff_max_frames):
-        y_start = round(best_start + i * best_pitch + box_pad_mm, 2)
+        pred_center = best_start + (i + 0.5) * best_pitch
+        g_left = snapped_gaps.get(i)
+        g_right = snapped_gaps.get(i + 1)
+        if g_left is not None and g_right is not None:
+            center = 0.5 * (g_left + g_right)
+        elif g_left is not None:
+            center = g_left + 0.5 * best_pitch
+        elif g_right is not None:
+            center = g_right - 0.5 * best_pitch
+        else:
+            center = pred_center
+        center = max(pred_center - 2.0, min(pred_center + 2.0, center))
+        y_start = round(max(0.0, center - 0.5 * eff_flen), 2)
         if y_start >= film_end_mm - 12.0:
             break
         if y_start + eff_flen > film_end_mm + 2.5:
@@ -458,3 +506,66 @@ def run_batch_frame_with_retry(
                     fatal=False,
                 )
             raise
+
+
+@dataclass
+class RollYTrackResult:
+    """Outcome of one closed-loop roll Y-offset tracking update."""
+
+    updated: bool
+    prev_offset_mm: float
+    new_offset_mm: float
+    implied_offset_mm: Optional[float]
+    delta_mm: float
+    confidence: float
+    reason: str = ""
+
+
+def compute_closed_loop_y_offset_step(
+    current_offset_mm: float,
+    implied_offset_mm: Optional[float],
+    confidence: float,
+    *,
+    alpha: float = 0.85,
+    min_confidence: float = 0.72,
+    max_delta_mm: float = 5.0,
+    max_step_mm: float = 2.5,
+    min_offset_mm: float = -20.0,
+    max_offset_mm: float = 25.0,
+) -> RollYTrackResult:
+    """Compute a guarded damped Y-offset update from a completed frame match."""
+    cur = float(current_offset_mm)
+    conf = float(confidence)
+    if implied_offset_mm is None or conf < float(min_confidence):
+        return RollYTrackResult(
+            updated=False,
+            prev_offset_mm=round(cur, 2),
+            new_offset_mm=round(cur, 2),
+            implied_offset_mm=round(float(implied_offset_mm), 2) if implied_offset_mm is not None else None,
+            delta_mm=0.0,
+            confidence=round(conf, 4),
+            reason="low_confidence",
+        )
+    imp = float(implied_offset_mm)
+    delta_mm = imp - cur
+    if abs(delta_mm) > float(max_delta_mm):
+        return RollYTrackResult(
+            updated=False,
+            prev_offset_mm=round(cur, 2),
+            new_offset_mm=round(cur, 2),
+            implied_offset_mm=round(imp, 2),
+            delta_mm=round(delta_mm, 3),
+            confidence=round(conf, 4),
+            reason="outlier_delta",
+        )
+    step = max(-float(max_step_mm), min(float(max_step_mm), float(alpha) * delta_mm))
+    new_offset = round(max(float(min_offset_mm), min(float(max_offset_mm), cur + step)), 2)
+    return RollYTrackResult(
+        updated=True,
+        prev_offset_mm=round(cur, 2),
+        new_offset_mm=new_offset,
+        implied_offset_mm=round(imp, 2),
+        delta_mm=round(delta_mm, 3),
+        confidence=round(conf, 4),
+        reason="ok",
+    )
