@@ -1424,6 +1424,11 @@ tbody tr:hover {
         <td>35mm 자동 필름 스트립 어댑터 (2~6컷 연속 급지 지원)</td>
       </tr>
       <tr>
+        <td><strong>SA-30</strong></td>
+        <td>35mm 롤 필름 어댑터 (<code>36Strip</code>)</td>
+        <td>최대 36~40컷 풀 롤 연속 프리뷰 · 자동 인덱싱 · 6컷 구간 이동 · 컨택트 시트 배치 스캔</td>
+      </tr>
+      <tr>
         <td><strong>MA-21</strong></td>
         <td>35mm 마운트 슬라이드 어댑터</td>
         <td>단일 슬라이드 마운트 자동 전환 · 수동 배출 · 36.0×24.0 mm 중앙 컷 배치</td>
@@ -1608,6 +1613,16 @@ tbody tr:hover {
     <li><strong><code>재배치</code>:</strong> 입력한 <code>시작(mm)</code>, <code>피치(mm)</code>, <code>길이(mm)</code> 수치에 맞춰 모든 프레임을 다시 정렬합니다.</li>
     <li><strong><code>컷 추가</code> / <code>컷 삭제</code>:</strong> 현재 스트립에 프레임을 1개 추가하거나, 현재 선택된 프레임을 목록에서 제거합니다.</li>
   </ul>
+
+  <div class="callout callout-info">
+    <h4>SA-30 풀 롤(36~40컷) 스캔 워크플로우</h4>
+    <p><code>36Strip</code> 규격의 <strong><code>SA-30</code></strong> 롤 필름 어댑터가 장착되면 자동으로 롤 스캔 모드가 활성화됩니다.</p>
+    <ul>
+      <li><strong>풀 롤 고속 프리뷰 &amp; 자동 인덱싱:</strong> <code>롤 프리뷰 스캔 (SA-30)</code> 실행 시 97 DPI 연속 패스(<code>240,000 MUD</code>)로 최대 40컷 전체를 훑고 필름 끝단(트레일러)에서 안전하게 종료하며, 2단계 자동 프레임 검출로 1~40컷 경계를 한 번에 배치합니다. (긴 오버뷰를 지원하지 않는 펌웨어에서는 자동으로 6컷 구간 모드로 전환됩니다.)</li>
+      <li><strong>6컷 구간 이동 &amp; 롤 스케일 보정:</strong> <code>◀ 이전 6컷</code> / <code>다음 6컷 ▶</code> / <code>처음 구간</code> 바로 구간별 정밀 확인이 가능하며, <code>LS-5000</code> 등에서는 2점·30컷 이송 스케일 보정으로 후반 컷 좌표를 정밀 정렬합니다.</li>
+      <li><strong>6열 컨택트 시트 &amp; 스마트 일괄 스캔:</strong> <code>컨택트 시트</code> 토글로 롤 전체 썸네일과 진행 상태(<code>대기</code>/<code>스캔 중</code>/<code>완료</code>/<code>실패</code>)를 한눈에 확인하며, <strong>일시정지/재개</strong>, 일시적 Busy/Seek 지연 최대 2회 자동 재시도 후 건너뛰기, <strong><code>실패 컷만 재스캔</code></strong>을 지원합니다.</li>
+    </ul>
+  </div>
 
   <div class="callout callout-info">
     <h4>MA-21 슬라이드 마운트 어댑터 자동 모드</h4>
@@ -1982,6 +1997,7 @@ tbody tr:hover {
     <li>
       <strong><code>오토포커스 (AF)</code> (<code>끄기</code> / <code>홀더당 1회</code> / <code>컷마다</code>) &amp; <code>재초점</code>:</strong>
       <strong><code>컷마다</code></strong>는 매 컷마다 필름 컬링에 맞춰 초점을 다시 잡으며, <strong><code>홀더당 1회</code></strong>는 홀더 장착·오버뷰 후 첫 컷(프리뷰 또는 본스캔)에서만 AF를 1회 실행하고 이후 컷에서는 초점을 유지해 컷당 AF 시간을 절약합니다. 새 오버뷰 스캔, 필름/홀더 배출, 홀더 교체 감지, 스캐너 재연결 또는 <strong><code>재초점</code></strong> 버튼 클릭 시 다음 컷에서 초점을 다시 맞춥니다.
+      <br><em>주의: <code>홀더당 1회</code>는 유리 압착 홀더(<code>FH-869G</code> / <code>FH-869GR</code>)에 권장됩니다. 글래스리스 스트립·롤 어댑터/홀더(<code>SA-21</code> · <code>SA-30</code> · <code>FH-869S</code> · <code>FH-835S</code>) 및 4000 DPI 스캔에서는 컷별 필름 컬링으로 2번 컷 이후 초점 이탈(가로 이송축 흐림)이 발생할 수 있으므로 <strong><code>컷마다</code></strong> 모드를 권장합니다.</em>
     </li>
     <li>
       <strong><code>프레임 자동 AE 사용</code>:</strong>
@@ -2524,7 +2540,7 @@ tbody tr:hover {
         라이선스는 <strong><code>GPL-3.0-or-later</code></strong>를 따릅니다.
       </p>
       <ul>
-        <li><strong>실기 검증 완료 기종</strong>: <code>Coolscan V ED [LS-50]</code>, <code>Coolscan 4000 ED [LS-4000]</code>, <code>Super Coolscan 5000 ED [LS-5000]</code>, <code>Super Coolscan 9000 ED [LS-9000]</code> 및 <code>SA-21</code> · <code>MA-21</code> / <code>LS-9000 홀더 (FH-869G/S/GR · FH-835S · FH-835M)</code>.</li>
+        <li><strong>실기 검증 완료 기종</strong>: <code>Coolscan V ED [LS-50]</code>, <code>Coolscan 4000 ED [LS-4000]</code>, <code>Super Coolscan 5000 ED [LS-5000]</code>, <code>Super Coolscan 9000 ED [LS-9000]</code> 및 <code>SA-21</code> · <code>SA-30</code> · <code>MA-21</code> / <code>LS-9000 홀더 (FH-869G/S/GR · FH-835S · FH-835M)</code>.</li>
         <li>소스 코드 열람, 버그 리포트 및 기여는 프로젝트 저장소를 통해 자유롭게 참여할 수 있습니다.</li>
       </ul>
     </article>

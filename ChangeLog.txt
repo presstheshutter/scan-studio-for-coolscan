@@ -1,5 +1,16 @@
 # Scan Studio for coolscan ChangeLog
 
+## [Unreleased]
+### Added / Fixed / Changed
+- **SA-30 (`36Strip`) 36~40컷 풀 롤 스캔 파이프라인 및 PR #18 (`hongsoona`) 통합 (`coolscan/scanner.py`, `coolscan/roll_scan.py`, `coolscan/gui/roll_contact_sheet.py`, `coolscan/gui/strip_canvas.py`, `coolscan/simulator.py`, `coolscan/gui/main_window.py`, `tests/test_sa30_adapter.py`, `tests/test_sa30_roll_phase2.py`, `tests/test_sa30_roll_sections.py`, `tests/test_sa30_ux_phase3.py`)**:
+  - `ADAPTER_MAP` 긴 키 우선 매칭(`_match_adapter_code`: `"36Strip"` > `"6Strip"`) 및 `VPD 0x01` 우선 판별로 `SA-30`이 `SA-21`로 오인식되던 버그를 수정하고, `AdapterInfo.is_sa30` / `is_strip_feeder` 및 동적 `strip_length_mm`(`1524.0 mm`, `SA-21` `232.0 mm` 불변)을 추가했습니다.
+  - `40슬롯` `0x88`/`0x8F` 좌표·이송 테이블(PR #18 `LS-50`/`LS-5000` `7-MUD` 반올림 가드 포함), `97 DPI` 풀 롤 연속 오버뷰(`240,000 MUD`, 트레일러 끝단 감지 안전 종료, `180s` 되감기 취소, 펌웨어 거부 시 6컷 구간 폴백), 2단계 조/세밀 자동 롤 인덱싱(`detect_roll_frames`, 1~40컷)을 구현했습니다.
+  - PR #18 `LS-5000` 2점/30컷 롤 이송 스케일 보정(`_calibrate_roll_y_scale`), 6컷 구간 이동 바(`◀ 이전 6컷` / `다음 6컷 ▶` / `처음 구간`) 및 긴 롤 캔버스 `max_zoom` 동적 스케일링을 통합했습니다.
+  - 6열 암실 컨택트 시트(`RollContactSheetWidget`), 일괄 스캔 일시정지/재개, 일시적 Sense busy/seek 지연 자동 재시도(최대 2회)·건너뛰기 및 `실패 컷만 재스캔`, `SA-30` XPan 풀 롤 프리셋(최대 22컷, `SA-21` 3컷 불변), `SA-30` 시뮬레이터를 추가했습니다.
+- **글래스리스 어댑터/홀더 `홀더당 1회` AF 초점 이탈 주의 안내 (`coolscan/gui/main_window.py`, `tests/test_sa30_ux_phase3.py`)**:
+  - `SA-21`, `SA-30`, `FH-869S`, `FH-835S`, `FH-835M` 등 글래스리스 환경에서 `홀더당 1회` AF 선택 시 컷별 필름 컬링으로 인한 초점 이탈(가로 이송축 흐림) 가능성을 알리는 경고 배너·툴팁 및 다중 컷 일괄 스캔 시작 `[주의]` 로그를 추가했습니다(`FH-869G`/`FH-869GR` 유리 압착 홀더 및 `MA-21` 단일 슬라이드 제외).
+  - 신규 회귀 테스트를 포함해 전체 자동 테스트 스위트를 총 **127종**(12개 테스트 모듈)으로 확장했습니다.
+
 ## [v1.3.0] - 2026-12-23
 ### Added / Fixed / Changed
 - **LS-9000 ED 네이티브 3-라인 동시 CCD 스캔 (`w[44]=0x40`) + 폐루프 3-CCD 게인 평탄화 (`coolscan/ls9000_threeline.py`, `coolscan/scanner.py`, `coolscan/simulator.py`, `coolscan/gui/main_window.py`, `tests/test_ls9000_threeline_af_pano.py`)**:

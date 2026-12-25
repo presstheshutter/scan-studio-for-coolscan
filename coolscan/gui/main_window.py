@@ -2785,8 +2785,10 @@ class CoolscanMainWindow(QMainWindow):
         self._combo_af_mode.setToolTip(
             "오토포커스(AF) 동작 모드:\n"
             "• 끄기: AF를 실행하지 않습니다.\n"
-            "• 홀더당 1회: 홀더 장착·프리뷰 후 첫 컷에서만 AF를 1회 실행하고 이후 컷은 초점을 유지해 시간을 절약합니다.\n"
-            "• 컷마다: 매 프레임 중앙에 AF를 수행합니다 (권장)."
+            "• 홀더당 1회: 홀더 장착·프리뷰 후 첫 컷에서만 AF를 1회 실행하고 이후 컷은 초점을 유지해 시간을 절약합니다. "
+            "(유리 압착 홀더 FH-869G/GR 권장 — 글래스리스 스트립·롤 SA-21/SA-30/FH-869S/FH-835S에서는 "
+            "컷별 필름 컬링으로 2번 컷 이후 초점 이탈·가로 흐림이 생길 수 있습니다.)\n"
+            "• 컷마다: 매 프레임 중앙에 AF를 수행합니다 (글래스리스·4000 DPI·롤 스캔 권장)."
         )
         self._combo_af_mode.currentIndexChanged.connect(self._on_af_mode_changed)
         af_row.addWidget(self._combo_af_mode, stretch=1)
@@ -2799,6 +2801,17 @@ class CoolscanMainWindow(QMainWindow):
         self._btn_refocus.clicked.connect(lambda _=False: self._on_refocus_clicked())
         af_row.addWidget(self._btn_refocus)
         f_scan.addRow(af_row)
+
+        self._lbl_af_warning = QLabel("")
+        self._lbl_af_warning.setWordWrap(True)
+        self._lbl_af_warning.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._lbl_af_warning.setStyleSheet(
+            "color: #f2c97d; background: rgba(242, 201, 125, 0.10); "
+            "border: 1px solid rgba(242, 201, 125, 0.35); border-radius: 4px; "
+            "padding: 4px 6px; font-size: 11px;"
+        )
+        self._lbl_af_warning.setVisible(False)
+        f_scan.addRow(self._lbl_af_warning)
 
         self._chk_frame_ae = QCheckBox("프레임 자동 AE 사용")
         self._chk_frame_ae.setToolTip(self._FRAME_AE_DEFAULT_TOOLTIP)
@@ -3173,11 +3186,19 @@ class CoolscanMainWindow(QMainWindow):
     def _on_refocus_clicked(self) -> None:
         self._reset_holder_af(log_msg=True)
 
+    def _is_glassless_multiframe_adapter(self) -> bool:
+        if self._is_ma21_adapter():
+            return False
+        adapter = self._active_adapter_label().strip().upper()
+        if "FH-869G" in adapter:
+            return False
+        return True
+
     def _update_af_ui(self) -> None:
         if hasattr(self, "_combo_af_mode"):
             self._combo_af_mode.setEnabled(not self._is_busy)
+        is_once = self._af_mode() == "once_per_holder"
         if hasattr(self, "_btn_refocus"):
-            is_once = self._af_mode() == "once_per_holder"
             self._btn_refocus.setEnabled(is_once and not self._is_busy)
             if is_once and self._holder_af_done:
                 self._btn_refocus.setToolTip("현재 홀더 초점 유지 중 — 클릭 시 다음 스캔에서 AF를 다시 실행합니다.")
@@ -3185,6 +3206,14 @@ class CoolscanMainWindow(QMainWindow):
                 self._btn_refocus.setToolTip(
                     "'홀더당 1회' AF 초점 캐시를 초기화해 다음 프리뷰/스캔에서 오토포커스(AF)를 다시 수행합니다."
                 )
+        if hasattr(self, "_lbl_af_warning"):
+            show_warn = is_once and self._is_glassless_multiframe_adapter()
+            if show_warn:
+                self._lbl_af_warning.setText(
+                    f"⚠ 글래스리스 어댑터({self._active_adapter_label()})는 컷마다 필름 컬링이 달라 "
+                    "2번 컷 이후 초점 이탈(가로 흐림)이 생길 수 있습니다. 4000 DPI·롤 스캔은 '컷마다' AF를 권장합니다."
+                )
+            self._lbl_af_warning.setVisible(show_warn)
 
     def _max_single_pass_mm(self) -> float:
         return float(
@@ -3783,6 +3812,7 @@ class CoolscanMainWindow(QMainWindow):
                 self._btn_diag.setText("SA-21 진단")
         self._update_scan_speed_ui()
         self._update_window_title()
+        self._update_af_ui()
         if not is_ls9000:
             return
 
@@ -3904,6 +3934,7 @@ class CoolscanMainWindow(QMainWindow):
         self._sync_persist_strip_lock_ui()
         self._sync_spectral_ui()
         self._update_window_title()
+        self._update_af_ui()
 
         if not is_ma21:
             return
@@ -6030,6 +6061,12 @@ class CoolscanMainWindow(QMainWindow):
             return
         self._last_task_is_batch = True
         self._log(f"일괄 스캔 시작: {len(targets)}컷 선택됨")
+        if len(targets) > 1 and self._af_mode() == "once_per_holder" and self._is_glassless_multiframe_adapter():
+            self._log(
+                f"[주의] 글래스리스 환경({self._active_adapter_label()})에서 '홀더당 1회' AF로 "
+                f"{len(targets)}컷 일괄 스캔을 진행합니다. 컷별 필름 컬링으로 2번 컷 이후 초점 이탈(가로 흐림)이 "
+                "발생할 수 있으니 4000 DPI·롤 스캔은 '컷마다' AF를 권장합니다."
+            )
         cfg = self._gather_scan_cfg()
         cfg["smart_recovery"] = bool(self._is_sa30_adapter() or len(targets) > 6)
         self._start_worker("scan_frames", frames=targets, cfg=cfg)

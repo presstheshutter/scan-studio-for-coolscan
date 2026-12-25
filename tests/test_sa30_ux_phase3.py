@@ -225,6 +225,74 @@ class TestSA30UxPhase3(unittest.TestCase):
         finally:
             win.close()
 
+    def test_glassless_once_per_holder_af_warning_and_width_invariant(self) -> None:
+        import tempfile
+        from PyQt5.QtCore import QSettings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "af_warn.ini")
+            settings = QSettings(ini_path, QSettings.IniFormat)
+            settings.setValue("app/auto_preview", False)
+            win = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=settings,
+            )
+            try:
+                # Default every_cut: warning hidden
+                self.assertEqual(win._af_mode(), "every_cut")
+                self.assertTrue(win._lbl_af_warning.isHidden())
+
+                # Switch to once_per_holder on SA-21: warning visible & width <= 1340
+                win._combo_af_mode.setCurrentIndex(win._combo_af_mode.findData("once_per_holder"))
+                self.assertFalse(win._lbl_af_warning.isHidden())
+                self.assertIn("SA-21", win._lbl_af_warning.text())
+                self.assertIn("컷마다", win._lbl_af_warning.text())
+                self.assertLessEqual(win.minimumSizeHint().width(), 1340)
+
+                # SA-30: warning visible & width <= 1340
+                win._combo_sim_adapter.setCurrentIndex(win._combo_sim_adapter.findData("SA-30"))
+                self.assertFalse(win._lbl_af_warning.isHidden())
+                self.assertIn("SA-30", win._lbl_af_warning.text())
+                self.assertLessEqual(win.minimumSizeHint().width(), 1340)
+
+                # MA-21 single slide: warning hidden
+                win._combo_sim_adapter.setCurrentIndex(win._combo_sim_adapter.findData("MA-21"))
+                self.assertTrue(win._lbl_af_warning.isHidden())
+
+                # LS-9000 glass holders hide warning; glassless holder shows warning
+                win._combo_sim_adapter.setCurrentIndex(win._combo_sim_adapter.findData("SA-21"))
+                win._connected_adapter = "FH-869G"
+                win._sync_ls9000_ui()
+                self.assertTrue(win._lbl_af_warning.isHidden())
+
+                win._connected_adapter = "FH-869GR"
+                win._sync_ls9000_ui()
+                self.assertTrue(win._lbl_af_warning.isHidden())
+
+                win._connected_adapter = "FH-869S"
+                win._sync_ls9000_ui()
+                self.assertFalse(win._lbl_af_warning.isHidden())
+
+                # Batch start logs non-blocking [주의] warning on SA-30 with 2+ enabled frames
+                win._connected_adapter = ""
+                win._combo_sim_adapter.setCurrentIndex(win._combo_sim_adapter.findData("SA-30"))
+                boxes = [
+                    FrameBox(index=1, y_mm=2.0, length_mm=36.0, x_mm=0.0, height_mm=24.0, enabled=True),
+                    FrameBox(index=2, y_mm=40.0, length_mm=36.0, x_mm=0.0, height_mm=24.0, enabled=True),
+                ]
+                win._strip_canvas.set_frames(boxes, select_idx=0)
+                logged: list[str] = []
+                with patch.object(win, "_start_worker"), patch.object(win, "_log", side_effect=logged.append):
+                    win._on_scan_batch_clicked()
+                self.assertTrue(
+                    any("[주의]" in msg and "홀더당 1회" in msg for msg in logged),
+                    f"Expected [주의] AF warning in logs, got: {logged}",
+                )
+            finally:
+                win.close()
+
 
 if __name__ == "__main__":
     unittest.main()
