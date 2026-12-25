@@ -579,6 +579,64 @@ class TestSA30RollPhase2(unittest.TestCase):
         finally:
             win.close()
 
+    def test_detect_roll_frames_dense_negative_highlights_and_mechanical_jitter(self) -> None:
+        # Reproduce real B&W roll failure: dense overexposed sky (raw_mean < 0.01) mid-roll
+        # combined with realistic camera mechanical pitch jitter (~±0.45 mm) and trailing zero padding.
+        px_per_mm = 3.75
+        n_frames = 34
+        nominal_pitch = 38.52
+        frame_len = 36.0
+        strip_len_mm = 1340.0
+        h = 96
+        w = int(round(strip_len_mm * px_per_mm))
+
+        rng = np.random.default_rng(42)
+        gap_positions = [0.6]
+        for i in range(n_frames):
+            jitter = float(rng.uniform(-0.45, 0.45)) if 0 < i < n_frames - 1 else 0.0
+            gap_positions.append(gap_positions[-1] + nominal_pitch + jitter)
+        # Keep cumulative walk realistic (~1.0 mm peak excursion)
+        actual_end_mm = gap_positions[-1] + 2.0
+        film_end_px = min(w, int(round(actual_end_mm * px_per_mm)))
+
+        img = np.zeros((h, w, 3), dtype=np.uint8)
+        # Clear film base (bright on negative) across active roll length; zeros after trailer
+        img[:, :film_end_px, :] = 195
+        y0, y1 = 6, h - 6
+        true_centers: list[float] = []
+        for i in range(n_frames):
+            g_l = gap_positions[i]
+            g_r = gap_positions[i + 1]
+            c_mm = 0.5 * (g_l + g_r)
+            true_centers.append(c_mm)
+            x0 = max(0, int(round((c_mm - 0.5 * frame_len) * px_per_mm)))
+            x1 = min(film_end_px, int(round((c_mm + 0.5 * frame_len) * px_per_mm)))
+            if i in (17, 18):
+                # Dense overexposed sky/highlight frame: raw pixels near 0 (must NOT be empty_col!)
+                img[y0:y1, x0:x1, :] = 1
+            else:
+                base_val = 28 + (i % 5) * 8
+                img[y0:y1, x0:x1, :] = base_val
+
+        det = detect_roll_frames(
+            img,
+            strip_length_mm=strip_len_mm,
+            strip_height_mm=25.06,
+            film_type="bw_negative",
+            base_pitch_mm=38.0,
+            frame_length_mm=frame_len,
+            max_frames=40,
+        )
+        self.assertEqual(det.detected_count, n_frames)
+        self.assertAlmostEqual(det.pitch_mm, nominal_pitch, delta=0.15)
+        for i, cand in enumerate(det.frames):
+            pred_c = cand.y_mm + 0.5 * cand.length_mm
+            self.assertLessEqual(
+                abs(pred_c - true_centers[i]),
+                0.8,
+                f"F{i+1} center {pred_c:.2f} mm drifted from true {true_centers[i]:.2f} mm",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
