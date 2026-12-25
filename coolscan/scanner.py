@@ -593,6 +593,10 @@ class CoolscanScanner:
     LS5000_SLOT6_Y_CORR_MM = -0.52  # LS-5000 SA-21 Slot 6(F6, target_y_mud >= 30000) 말단 롤러 이송 보정
     # Nikon LS-5000 power-on neutral slide reference exposures (avoids C-41 orange-mask defaults)
     SLIDE_FIXED_EXPOSURES: dict[int, int] = {1: 58566, 2: 53629, 3: 45359}
+    # SA-30 (또는 SA-30 개조 SA-21) 롤 필름 구간 이동: 6컷 x 38.0mm(8퍼포레이션) 단위로 기준 Y를 옮긴다
+    ROLL_SECTION_FRAMES = 6
+    ROLL_FRAME_PITCH_MM = 38.0
+    ROLL_SECTION_PREVIEW_SLOTS = 8  # 구간 프리뷰 길이 (연속 97 DPI 프리뷰 ~303mm와 동일한 8슬롯)
 
     def _log_debug(self, func_name: str, details: dict) -> None:
         """Write detailed scan/hardware operation log to logs/scan_debug.log without locking."""
@@ -649,6 +653,53 @@ class CoolscanScanner:
         if self._adapter is None:
             return True
         return self._adapter.is_strip_feeder
+
+    @property
+    def supports_roll_sections(self) -> bool:
+        """True when a 35mm roll feeder (SA-30 / SA-30-modded SA-21) reports more than 6 addressable frames."""
+        if self.profile.model_key == "LS-9000" or self.is_single_slide_adapter:
+            return False
+        return int(self.profile.max_slots) > self.MAX_SLOTS
+
+    @property
+    def roll_section_advance_mm(self) -> float:
+        return float(self.ROLL_SECTION_FRAMES * self.ROLL_FRAME_PITCH_MM)
+
+    @property
+    def max_roll_base_mm(self) -> float:
+        """Largest roll base (film mm) that still leaves two addressable slots before the last hardware slot."""
+        if not self.supports_roll_sections:
+            return 0.0
+        limit_mud = (int(self.profile.max_slots) - 3) * int(self.profile.slot_pitch_mud)
+        return max(0.0, limit_mud * 25.4 / max(1, self.profile.mud) / max(1e-6, self.y_scale()))
+
+    @property
+    def roll_base_mm(self) -> float:
+        return float(self._roll_base_mm) if self.supports_roll_sections else 0.0
+
+    def set_roll_base_mm(self, base_mm: float) -> float:
+        """Move the strip coordinate origin along the roll (film mm); 0 restores the normal first-section origin."""
+        if not self.supports_roll_sections:
+            self._roll_base_mm = 0.0
+            return 0.0
+        new_base = min(self.max_roll_base_mm, max(0.0, float(base_mm)))
+        if abs(new_base - self._roll_base_mm) > 1e-6:
+            self._overview_lead_mm = 0.0
+            self._last_overview_result = None
+        self._roll_base_mm = new_base
+        return new_base
+
+    def _hw_y_origin_mm(self) -> float:
+        """Additive hardware Y origin (mm): LS-9000 holder lead bar, or the active SA-30 roll section base."""
+        return self._ls9000_holder_y_origin_mm() + self.roll_base_mm * self.y_scale()
+
+    def _roll_section_origin_mud(self) -> Optional[int]:
+        """Hardware Y (MUD) of canvas y=0 for a roll section beyond the first one (None when inactive)."""
+        if self.roll_base_mm <= 0.0:
+            return None
+        hw_mm = max(0.0, self.roll_base_mm * self.y_scale() + self.get_y_offset_mm())
+        origin, _, _ = self._encode_transport_origin(int(round(hw_mm * self.profile.mud / 25.4)))
+        return origin
 
     @property
     def max_panorama_mm(self) -> float:
@@ -757,6 +808,9 @@ class CoolscanScanner:
         self._y_offset_override_mm: Optional[float] = None
         self._ma21_y_offset_mm: float = 0.0
         self._overview_lead_mm: float = 0.0
+        self._roll_base_mm: float = 0.0
+        self._roll_y_scale: Optional[float] = None
+        self._roll_full_preview_unsupported: bool = False
         self._last_overview_result: Optional["ScanResult"] = None
         if transport is not None and transport.summary is not None:
             self.profile = ScannerProfile.for_model(
@@ -798,6 +852,9 @@ class CoolscanScanner:
     def y_scale(self) -> float:
         if self.is_single_slide_adapter:
             return 1.0
+        if self._roll_y_scale is not None and self.supports_roll_sections:
+            # SA-30 롤 급지 모드 실측 이송 배율 (자동 Y보정 2점 프로브; SA-21 기본 상수는 변경하지 않음)
+            return float(self._roll_y_scale)
         if self.profile.model_key == "LS-50":
             return float(self.LS50_Y_SCALE)
         if self.profile.model_key == "LS-5000":
@@ -822,6 +879,9 @@ class CoolscanScanner:
         self._identity = None
         self._adapter = None
         self._overview_lead_mm = 0.0
+        self._roll_base_mm = 0.0
+        self._roll_y_scale = None
+        self._roll_full_preview_unsupported = False
         self._ls9000_overview_dpi_cache = None
 
     def display_model_name(self) -> str:
@@ -891,6 +951,9 @@ class CoolscanScanner:
         self._identity = None
         self._adapter = None
         self._overview_lead_mm = 0.0
+        self._roll_base_mm = 0.0
+        self._roll_y_scale = None
+        self._roll_full_preview_unsupported = False
         self._ls9000_overview_dpi_cache = None
 
     def cancel_pending_io(self) -> None:
@@ -1476,6 +1539,13 @@ class CoolscanScanner:
             ]
 
         target_slot = min(max_slots - 1, slot_idx + 1) if slot_idx < max_slots - 1 else max_slots - 1
+        if (
+            max_slots > CoolscanScanner.MAX_SLOTS
+            and target_slot < max_slots - 1
+            and hw_y > target_slot * (slot_pitch_mud - 7)
+        ):
+            # SA-30 롤(40슬롯): hw_y가 슬롯 배수 직전이면 7 MUD 반올림으로 6006 MUD 초과 슬롯이 생기므로 한 칸 더 나눈다
+            target_slot += 1
         starts = [0]
         for i in range(1, target_slot):
             s_i, _, _ = CoolscanScanner._encode_transport_origin(
@@ -1638,6 +1708,7 @@ class CoolscanScanner:
         """Eject strip film from SA-21 using RESERVE + 0xE0(0xD0, 13B) + 0xC1 with 0x02/04/02 init recovery."""
         self._cached_exposures = None
         self._overview_lead_mm = 0.0
+        self._roll_base_mm = 0.0
         if self.is_single_slide_adapter:
             self._log_debug("eject_film_manual_ma21", {
                 "model": self.profile.model_key,
@@ -1782,6 +1853,7 @@ class CoolscanScanner:
         """Feed/load strip film into SA-21 using Vendor 0xE0(0xD1, 13B zeros) + 0xC1 trigger."""
         self._cached_exposures = None
         self._overview_lead_mm = 0.0
+        self._roll_base_mm = 0.0
         self.open()
         self.transport.set_timeouts(read_s=60, write_s=30)
         s_w = self._retry_on_ua(lambda: self.vendor_write_e0(0xD1, bytes(13)))
@@ -3562,7 +3634,7 @@ class CoolscanScanner:
         # 1. 사용자 지정 좌표에 모델별 Y 보정 적용 (선단 보강 병합 시 lead_mm 차감 후 오프셋 반영)
         eff_offset_mm = float(y_offset_mm) if y_offset_mm is not None else self.get_y_offset_mm()
         lead_mm = 0.0 if y_offset_mm is not None else float(self._overview_lead_mm)
-        holder_y_origin_mm = self._ls9000_holder_y_origin_mm()
+        holder_y_origin_mm = self._hw_y_origin_mm()
         calibrated_y_mm = max(0.0, (y_mm - lead_mm) * self.y_scale() + eff_offset_mm + holder_y_origin_mm)
         target_y_mud = int(round(calibrated_y_mm * mud / 25.4))
         slot6_corr_mm = 0.0
@@ -4036,7 +4108,7 @@ class CoolscanScanner:
 
         eff_offset_mm = float(y_offset_mm) if y_offset_mm is not None else self.get_y_offset_mm()
         lead_mm = 0.0 if y_offset_mm is not None else float(self._overview_lead_mm)
-        holder_y_origin_mm = self._ls9000_holder_y_origin_mm()
+        holder_y_origin_mm = self._hw_y_origin_mm()
         y_scale = self.y_scale()
         max_span_mud = self._max_y_span_mud()
 
@@ -4659,9 +4731,156 @@ class CoolscanScanner:
             })
             if measured is not None:
                 self.set_y_offset_mm(measured)
+                if self.supports_roll_sections and self.roll_base_mm <= 0.0 and matched_y_mm is not None:
+                    refined = self._calibrate_roll_y_scale(
+                        overview_result,
+                        lead_mm=lead_mm,
+                        near_matched_y_mm=float(matched_y_mm),
+                        near_hw_y_mm=float(probe_res.y_mm),
+                        probe_dpi=int(probe_res.dpi),
+                        cancel_event=cancel_event,
+                        progress_cb=progress_cb,
+                    )
+                    if refined is not None:
+                        measured = refined
                 return measured, conf, frame_idx
 
         return None, best_conf, last_frame_idx
+
+    def _calibrate_roll_y_scale(
+        self,
+        overview_result: "ScanResult",
+        lead_mm: float,
+        near_matched_y_mm: float,
+        near_hw_y_mm: float,
+        probe_dpi: int,
+        cancel_event: Optional[threading.Event] = None,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+    ) -> Optional[float]:
+        """Solve roll feed scale from a ~6-frame baseline, then refine it on a far frame of a full-roll preview."""
+        refined: Optional[float] = None
+        min_far_y_mm = 0.0
+        for max_far_frames in (6.0, 30.0):
+            step = self._roll_scale_probe(
+                overview_result,
+                lead_mm=lead_mm,
+                near_matched_y_mm=near_matched_y_mm,
+                near_hw_y_mm=near_hw_y_mm,
+                probe_dpi=probe_dpi,
+                max_far_frames=max_far_frames,
+                min_far_y_mm=min_far_y_mm,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+            )
+            if step is None:
+                break
+            refined, far_y_used = step
+            min_far_y_mm = far_y_used + 6.0 * float(self.ROLL_FRAME_PITCH_MM)
+        return refined
+
+    def _roll_scale_probe(
+        self,
+        overview_result: "ScanResult",
+        lead_mm: float,
+        near_matched_y_mm: float,
+        near_hw_y_mm: float,
+        probe_dpi: int,
+        max_far_frames: float,
+        min_far_y_mm: float,
+        cancel_event: Optional[threading.Event] = None,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+    ) -> Optional[tuple[float, float]]:
+        """SA-30 roll mode: probe a second, far frame and solve feed scale + offset from the two matches.
+
+        The fixed SA-21 feed ratio (LS50_Y_SCALE / LS5000_Y_SCALE) does not hold once the feeder runs
+        in SA-30 mode, which shows up as frames drifting toward the next cut further down the roll.
+        Returns (refined Y offset mm, far probe y mm), or None when the far probe is unusable (scale unchanged).
+        """
+        pitch_mm = float(self.ROLL_FRAME_PITCH_MM)
+        probe_h_mm = float(self.max_single_pass_mm)
+        ov_film_mm = float(overview_result.h_mm) - float(lead_mm)
+        ov_gray = _rgb_to_luma_01(overview_result.rgb)
+        h_ov, w_ov = ov_gray.shape[:2]
+        mm_per_px = float(overview_result.h_mm) / max(1, h_ov)
+        x0 = max(1, int(w_ov * 0.15))
+        x1 = min(w_ov - 1, int(w_ov * 0.85))
+
+        far_y = min(float(max_far_frames), np.floor((ov_film_mm - probe_h_mm - 2.0) / pitch_mm)) * pitch_mm
+        while far_y - near_matched_y_mm >= 3.0 * pitch_mm - 1.0 and far_y >= float(min_far_y_mm):
+            r0 = max(0, min(h_ov - 1, int(round((far_y + lead_mm) / mm_per_px))))
+            r1 = max(r0 + 1, min(h_ov, int(round((far_y + lead_mm + probe_h_mm) / mm_per_px))))
+            if x1 > x0 and float(np.std(ov_gray[r0:r1, x0:x1])) >= 0.008:
+                break
+            far_y -= pitch_mm
+        else:
+            self._log_debug("calibrate_roll_y_scale", {"skipped": "no far frame with image content"})
+            return None
+
+        cur_scale = self.y_scale()
+        cur_offset = self.get_y_offset_mm()
+        try:
+            probe_res = self.scan_window(
+                x_mm=0.0,
+                y_mm=float(far_y),
+                w_mm=self.max_x_mm,
+                h_mm=probe_h_mm,
+                dpi=int(probe_dpi),
+                bit_depth=14,
+                include_ir=False,
+                autofocus_first=False,
+                multisampling=1,
+                cancel_event=cancel_event,
+                progress_cb=(lambda frac, msg: progress_cb(frac, f"롤 이송 배율 프로브 ({msg})")) if progress_cb else None,
+                skip_ae=True,
+                y_offset_mm=cur_offset,
+            )
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            self._log_debug("calibrate_roll_y_scale", {"skipped": repr(exc)})
+            return None
+
+        far_off, far_conf = estimate_y_offset_from_probe(
+            overview_rgb=overview_result.rgb,
+            overview_h_mm=float(overview_result.h_mm),
+            probe_rgb=probe_res.rgb,
+            probe_h_mm=float(probe_res.h_mm),
+            probe_hw_y_mm=float(probe_res.y_mm),
+            probe_req_y_mm=float(far_y),
+            y_scale=cur_scale,
+            min_offset_mm=-20.0,
+            max_offset_mm=25.0,
+            overview_lead_mm=lead_mm,
+        )
+        details = {
+            "model": self.profile.model_key,
+            "near_matched_y_mm": f"{near_matched_y_mm:.2f}",
+            "near_hw_y_mm": f"{near_hw_y_mm:.2f}",
+            "far_req_y_mm": f"{far_y:.2f}",
+            "far_hw_y_mm": f"{float(probe_res.y_mm):.2f}",
+            "far_conf": f"{far_conf:.4f}",
+            "prev_scale": f"{cur_scale:.5f}",
+            "prev_offset_mm": f"{cur_offset:+.2f}",
+        }
+        if far_off is None:
+            details["skipped"] = "far probe match failed"
+            self._log_debug("calibrate_roll_y_scale", details)
+            return None
+        far_matched_y_mm = (float(probe_res.y_mm) - float(far_off)) / max(1e-6, cur_scale)
+        span_mm = far_matched_y_mm - near_matched_y_mm
+        new_scale = (float(probe_res.y_mm) - near_hw_y_mm) / span_mm if span_mm > 1.0 else 0.0
+        details["far_matched_y_mm"] = f"{far_matched_y_mm:.2f}"
+        details["new_scale"] = f"{new_scale:.5f}"
+        if not (0.96 <= new_scale <= 1.05):
+            details["skipped"] = "scale out of range"
+            self._log_debug("calibrate_roll_y_scale", details)
+            return None
+        new_offset = round(near_hw_y_mm - new_scale * near_matched_y_mm, 2)
+        self._roll_y_scale = float(new_scale)
+        self.set_y_offset_mm(new_offset)
+        details["new_offset_mm"] = f"{new_offset:+.2f}"
+        self._log_debug("calibrate_roll_y_scale", details)
+        return new_offset, float(far_y)
 
     def _prepend_overview_leading_edge(
         self,
@@ -5290,8 +5509,13 @@ class CoolscanScanner:
         skip_ae: bool = False,
         film_type: str = "color_negative",
         use_continuous: bool = True,
+        roll_full_preview: bool = False,
     ) -> ScanResult:
-        """Scan 6-slot 35mm strip panorama at fast 100 DPI (or LS-9000 holder overview) with shared AE."""
+        """Scan 6-slot 35mm strip panorama at fast 100 DPI (or LS-9000 holder overview) with shared AE.
+
+        roll_full_preview: SA-30 roll feeders only - run the continuous 97 DPI overview over every
+        addressable slot (up to 40 frames) in one pass instead of the fixed ~303 mm SA-21 window.
+        """
         t0 = time.perf_counter()
         self._overview_lead_mm = 0.0
         self._prepare_and_wait_ready(cancel_event=cancel_event)
@@ -5386,23 +5610,33 @@ class CoolscanScanner:
                 exposures = self._cached_exposures or {1: 72851, 2: 112781, 3: 126529}
             self._strip_overview_exposures = dict(exposures)
 
+            # SA-30 롤 구간(2구간 이후)은 연속 프리뷰(hw_y=0 고정) 대신 절대 Y 슬롯 분할 프리뷰를 사용한다
+            roll_origin_mud = self._roll_section_origin_mud()
+
             # Try continuous 97-DPI strip scan (0xE0/0xB4 -> 0xC1 -> scan_kind=0x02)
-            is_sa30_roll = bool(self.is_sa30_adapter or int(self.profile.max_slots) > 6)
-            b4_init_timeout_s = 60.0 if is_sa30_roll else 30.0
-            b4_wait_timeout_s = 90.0 if is_sa30_roll else 15.0
-            if use_continuous:
+            # SA-30 롤 전체 고속 프리뷰: 연속 프리뷰 창 길이를 전체 슬롯(최대 40컷)으로 늘린다.
+            # 펌웨어가 긴 창을 거부하면 표준 길이(~303mm)로 재시도하고 이후에는 표준 길이만 쓴다.
+            is_sa30_roll = bool(self.is_sa30_adapter or self.supports_roll_sections)
+            roll_full_h_mud = 0
+            if (
+                (roll_full_preview or float(length_mm) > 350.0)
+                and use_continuous
+                and roll_origin_mud is None
+                and self.supports_roll_sections
+                and not self._roll_full_preview_unsupported
+            ):
+                roll_full_h_mud = int(self.profile.max_slots) * int(self.profile.slot_pitch_mud)
+            b4_init_timeout_s = 60.0 if roll_full_h_mud else 30.0
+            b4_wait_timeout_s = 180.0 if roll_full_h_mud else 15.0
+
+            if use_continuous and roll_origin_mud is None:
                 cont_done = False
                 b4_active = False
                 try:
                     is_ved = self.profile.model_key in ("LS-50", "LS-5000")
                     cont_dpi = _VED_OVERVIEW_DPI
                     cont_pitch = max(1, self.profile.mud // cont_dpi)
-                    if is_sa30_roll:
-                        req_h_mud = int(round(clamped_len_mm * self.profile.mud / 25.4))
-                        max_roll_h_mud = self.profile.max_slots * self.profile.slot_pitch_mud
-                        cont_h_mud = max(_VED_OVERVIEW_LENGTH_MUD, min(max_roll_h_mud, req_h_mud))
-                    else:
-                        cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
+                    cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
                     if is_ved:
                         cont_lw = _VED_OVERVIEW_WIDTH_PX
                         cont_w_mud = self.profile.max_x_mud
@@ -5420,11 +5654,13 @@ class CoolscanScanner:
                         chunk_bytes = cont_lw * 64 * 3 * 2
                         line_pitch_mud = cont_pitch + 1
 
-                    cont_lh = max(2, cont_h_mud // cont_pitch)
+                    std_cont_h_mud = cont_h_mud
                     cont_bpp = self.profile.max_bits
 
                     cont_ok = False
                     for cont_attempt in range(2):
+                        cont_h_mud = roll_full_h_mud if roll_full_h_mud > std_cont_h_mud else std_cont_h_mud
+                        cont_lh = max(2, cont_h_mud // cont_pitch)
                         # Both LS-50 and LS-4000 require standard 6-slot boundaries loaded before 0xE0/0xB4
                         s_pre_bd = self._retry_on_ua(
                             lambda: self.set_strip_boundaries(
@@ -5514,6 +5750,14 @@ class CoolscanScanner:
 
                         if cont_ok:
                             break
+                        if roll_full_h_mud:
+                            self._log_debug("scan_strip_overview_roll_full_rejected", {
+                                "model": self.profile.model_key,
+                                "h_mud": roll_full_h_mud,
+                                "attempt": cont_attempt,
+                            })
+                            self._roll_full_preview_unsupported = True
+                            roll_full_h_mud = 0
                         if cont_attempt == 0:
                             if b4_active:
                                 try:
@@ -5569,12 +5813,17 @@ class CoolscanScanner:
                                 "stage": "issue_scan",
                                 "sense": s_sc.summary_ko(),
                             })
+                            if roll_full_h_mud:
+                                self._roll_full_preview_unsupported = True
                     else:
                         s_sc = None
 
                     if s_sc is not None and s_sc.is_ok:
                         if progress_cb:
-                            progress_cb(0.15, "고속 연속 스트립 스캔 중 (97 DPI)...")
+                            progress_cb(
+                                0.15,
+                                "롤 전체 고속 연속 스캔 중 (97 DPI)..." if roll_full_h_mud else "고속 연속 스트립 스캔 중 (97 DPI)...",
+                            )
                         self.wait_ready(timeout_s=30.0, poll_interval_s=0.05, cancel_event=cancel_event)
                         gw1 = b""
                         for wid in (1, 2, 3):
@@ -5626,6 +5875,7 @@ class CoolscanScanner:
                             "read_chunks": read_chunks,
                             "read_s": f"{time.perf_counter() - t_read0:.2f}",
                             "last_read_sense": last_read_sense.summary_ko() if last_read_sense is not None else "none",
+                            "roll_full_h_mud": roll_full_h_mud,
                             "line_pitch_mud": line_pitch_mud,
                             "gw1": gw1_info,
                             "d87_24_hex": d87_24.hex(" ") if d87_24 else "",
@@ -5700,6 +5950,7 @@ class CoolscanScanner:
                             s_b4_off_str = s_b4_off.summary_ko()
                             s_c1_off = self.vendor_trigger_c1()
                             s_c1_off_str = s_c1_off.summary_ko()
+                            # 롤 전체 프리뷰는 최대 ~1.5m를 되감으므로 원점 복귀 대기를 넉넉히 두면서 사용자 취소도 즉시 반영한다
                             s_post = self.wait_ready(
                                 timeout_s=b4_wait_timeout_s,
                                 poll_interval_s=0.05,
@@ -5744,13 +5995,41 @@ class CoolscanScanner:
                 slot_max_h = self.profile.slot_max_h_mud
                 max_span_mud = self.profile.max_slots * slot_step_mud
                 n_slots = max(1, min(self.profile.max_slots, int(np.ceil(total_h_mud / slot_step_mud))))
+                # 롤 구간: 타일 한 장이 담는 실제 필름 길이(최대 slot_max_h)를 넘지 않게 전진시켜 빈틈 없이 잇는다.
+                # 필름 전진량 = 명령 전진량 / y_scale 이므로 타일은 그만큼만 남기고 다음 타일을 붙인다.
+                roll_scale = max(1e-6, self.y_scale())
+                roll_film_step_mud = min(slot_step_mud / roll_scale, float((slot_max_h // pitch) * pitch))
+                roll_hw_step_mud = roll_film_step_mud * roll_scale
+                roll_film_step_px = roll_film_step_mud / pitch
+                if roll_origin_mud is not None:
+                    roll_limit_mud = (self.profile.max_slots - 1) * slot_step_mud
+                    n_slots = max(
+                        1,
+                        min(
+                            self.ROLL_SECTION_PREVIEW_SLOTS,
+                            int((roll_limit_mud - roll_origin_mud) // roll_hw_step_mud),
+                        ),
+                    )
+                    self._log_debug("scan_strip_overview_roll_section", {
+                        "model": self.profile.model_key,
+                        "roll_base_mm": f"{self.roll_base_mm:.2f}",
+                        "roll_origin_mud": roll_origin_mud,
+                        "n_slots": n_slots,
+                        "y_offset_mm": f"{self.get_y_offset_mm():+.2f}",
+                    })
 
                 rgb_parts: list[np.ndarray] = []
                 slot_trailer_reached = False
                 for ti in range(n_slots):
-                    raw_ty_mud = ti * slot_step_mud
-                    ty_mud, _, _ = self._encode_transport_origin(raw_ty_mud)
-                    rem_mud = min(slot_max_h, max_span_mud - ty_mud, total_h_mud - ty_mud)
+                    if roll_origin_mud is not None:
+                        ty_mud, _, _ = self._encode_transport_origin(
+                            roll_origin_mud + int(round(ti * roll_hw_step_mud))
+                        )
+                        rem_mud = slot_max_h
+                    else:
+                        raw_ty_mud = ti * slot_step_mud
+                        ty_mud, _, _ = self._encode_transport_origin(raw_ty_mud)
+                        rem_mud = min(slot_max_h, max_span_mud - ty_mud, total_h_mud - ty_mud)
                     if rem_mud <= pitch * 2:
                         break
                     tlh = max(2, rem_mud // pitch)
@@ -5779,6 +6058,9 @@ class CoolscanScanner:
                             cancel_event=cancel_event,
                             progress_cb=tile_cb,
                         )
+                        if roll_origin_mud is not None:
+                            keep_px = int(round((ti + 1) * roll_film_step_px)) - int(round(ti * roll_film_step_px))
+                            t_rgb = t_rgb[: max(2, min(int(t_rgb.shape[0]), keep_px))]
                         rgb_parts.append(t_rgb)
                     except self.ScannerSenseError as exc:
                         if ti >= 1 and (
@@ -5787,6 +6069,11 @@ class CoolscanScanner:
                         ):
                             slot_trailer_reached = True
                             break
+                        if roll_origin_mud is not None and self._is_end_of_film_sense(exc.sense):
+                            raise RuntimeError(
+                                f"롤 필름이 이 구간(+{self.roll_base_mm:.0f} mm)까지 닿지 않습니다. "
+                                "이전 구간으로 돌아가 주세요."
+                            ) from exc
                         raise
 
                 if not rgb_parts:

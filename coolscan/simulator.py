@@ -181,6 +181,25 @@ class SimulatedCoolscanScanner:
     def is_strip_feeder_adapter(self) -> bool:
         return self._adapter_model.upper() in ("SA-21", "SA-30")
 
+    ROLL_SECTION_FRAMES = 6
+    roll_section_advance_mm = 228.0
+    max_roll_base_mm = 1368.0
+
+    @property
+    def supports_roll_sections(self) -> bool:
+        return self.is_sa30_adapter
+
+    @property
+    def roll_base_mm(self) -> float:
+        return float(getattr(self, "_roll_base_mm", 0.0)) if self.is_sa30_adapter else 0.0
+
+    def set_roll_base_mm(self, base_mm: float) -> float:
+        if not self.is_sa30_adapter:
+            self._roll_base_mm = 0.0
+            return 0.0
+        self._roll_base_mm = min(float(self.max_roll_base_mm), max(0.0, float(base_mm)))
+        return self._roll_base_mm
+
     @property
     def max_x_mm(self) -> float:
         return self.MAX_X_MM
