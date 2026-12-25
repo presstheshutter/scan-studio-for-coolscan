@@ -43,6 +43,7 @@ from PyQt5.QtWidgets import (
     QSlider,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QTabWidget,
     QTextBrowser,
     QVBoxLayout,
@@ -51,6 +52,8 @@ from PyQt5.QtWidgets import (
 
 from .. import __version__
 from ..panorama import estimate_ls9000_panorama_tile_count, estimate_panorama_tile_count
+from ..roll_scan import detect_roll_frames, run_batch_frame_with_retry
+from .roll_contact_sheet import RollContactSheetWidget
 from ..processing import (
     RenderParams,
     _is_positive_film,
@@ -458,6 +461,8 @@ class ScanWorker(QThread):
     stripReady = pyqtSignal(object)
     yOffsetCalibrated = pyqtSignal(object, float, int)
     frameScanned = pyqtSignal(int, object, float)
+    frameStarting = pyqtSignal(int, int, int)
+    frameFailed = pyqtSignal(int, str)
     framePreviewed = pyqtSignal(int, object, float)
     finishedTask = pyqtSignal(str, bool, str, object)
     cancelFailed = pyqtSignal(str)
@@ -478,10 +483,23 @@ class ScanWorker(QThread):
         self.scan_cfg = scan_cfg or {}
         self.usb_lock = usb_lock
         self.cancel_event = threading.Event()
+        self._pause_event = threading.Event()
+        self._pause_event.set()
         self.scanned_success_count: int = 0
+        self.failed_frames: list[tuple[int, str]] = []
+
+    def pause(self) -> None:
+        self._pause_event.clear()
+
+    def resume(self) -> None:
+        self._pause_event.set()
+
+    def is_paused(self) -> bool:
+        return not self._pause_event.is_set()
 
     def cancel(self) -> None:
         self.cancel_event.set()
+        self._pause_event.set()
         try:
             self.scanner.cancel_pending_io()
         except Exception as exc:
@@ -696,47 +714,118 @@ class ScanWorker(QThread):
                 if isinstance(locked_exposures, dict) and lock_exposure:
                     opt_scan_kw["locked_exposures"] = dict(locked_exposures)
                 opt_scan_kw = _filter_supported_kwargs(self.scanner.scan_window, opt_scan_kw)
+                smart_recovery = bool(self.scan_cfg.get("smart_recovery", False))
 
                 for i, box in enumerate(self.frames):
+                    if not self._pause_event.is_set():
+                        self._emit_prog(
+                            i / max(1, total),
+                            f"[일시정지됨 · {i}/{total}컷 완료 — 재개 대기 중]",
+                        )
+                        while not self._pause_event.is_set():
+                            if self.cancel_event.is_set():
+                                raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                            self._pause_event.wait(0.1)
                     if self.cancel_event.is_set():
                         raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                    self.frameStarting.emit(box.index, i + 1, total)
 
                     def sub_cb(frac: float, msg: str, idx: int = i, fnum: int = box.index) -> None:
                         overall = (idx + frac) / max(1, total)
                         self._emit_prog(overall, f"[F{fnum} ({idx + 1}/{total})] {msg}")
 
                     cut_af = af_pending if af_mode != "off" else False
-                    res = self.scanner.scan_window(
-                        x_mm=box.x_mm,
-                        y_mm=box.y_mm,
-                        w_mm=box.height_mm,
-                        h_mm=box.length_mm,
-                        dpi=dpi,
-                        bit_depth=bit_depth,
-                        include_ir=include_ir,
-                        autofocus_first=cut_af,
-                        multisampling=multisampling,
-                        skip_ae=effective_skip_ae,
-                        film_type=film_type,
-                        dual_exposure=dual_exposure,
-                        dual_exposure_ev=dual_exposure_ev,
-                        cancel_event=self.cancel_event,
-                        progress_cb=sub_cb,
-                        **opt_scan_kw,
-                    )
+
+                    def _do_scan_cut(
+                        b: FrameBox = box,
+                        do_af: bool = cut_af,
+                        cb: Callable[[float, str], None] = sub_cb,
+                    ) -> ScanResult:
+                        return self.scanner.scan_window(
+                            x_mm=b.x_mm,
+                            y_mm=b.y_mm,
+                            w_mm=b.height_mm,
+                            h_mm=b.length_mm,
+                            dpi=dpi,
+                            bit_depth=bit_depth,
+                            include_ir=include_ir,
+                            autofocus_first=do_af,
+                            multisampling=multisampling,
+                            skip_ae=effective_skip_ae,
+                            film_type=film_type,
+                            dual_exposure=dual_exposure,
+                            dual_exposure_ev=dual_exposure_ev,
+                            cancel_event=self.cancel_event,
+                            progress_cb=cb,
+                            **opt_scan_kw,
+                        )
+
+                    if smart_recovery:
+                        def _on_retry(attempt: int, max_r: int, err_msg: str, idx: int = i, fnum: int = box.index) -> None:
+                            self._emit_prog(
+                                idx / max(1, total),
+                                f"[F{fnum} ({idx + 1}/{total})] 일시 응답 지연 — 자동 재시도 ({attempt}/{max_r}): {err_msg}",
+                            )
+
+                        outcome = run_batch_frame_with_retry(
+                            _do_scan_cut,
+                            scanner=self.scanner,
+                            max_retries=2,
+                            cancel_event=self.cancel_event,
+                            retry_cb=_on_retry,
+                            skip_on_failure=(total > 1),
+                        )
+                        if not outcome.succeeded:
+                            if outcome.fatal:
+                                raise outcome.error  # type: ignore[misc]
+                            reason_txt = str(outcome.error)
+                            self.failed_frames.append((box.index, reason_txt))
+                            self.frameFailed.emit(box.index, reason_txt)
+                            self._emit_prog(
+                                (i + 1) / max(1, total),
+                                f"[F{box.index} ({i + 1}/{total})] 실패(건너뜀): {reason_txt}",
+                            )
+                            continue
+                        res = outcome.result
+                    else:
+                        res = _do_scan_cut()
                     if cut_af and af_mode == "once_per_holder":
                         af_pending = False
                     if float(res.h_mm) < float(box.length_mm) - (2.5 if getattr(res, "tile_count", 1) > 1 else 0.5):
+                        limit_lbl = (
+                            f"약 {float(getattr(self.scanner, 'strip_length_mm', 227.0)):.0f} mm"
+                            if (
+                                getattr(self.scanner, "is_sa30_adapter", False)
+                                or getattr(getattr(self.scanner, "profile", None), "model_key", "") == "LS-9000"
+                            )
+                            else "약 227 mm"
+                        )
                         self._emit_prog(
                             (i + 1) / max(1, total),
-                            f"[F{box.index}] 스캐너 이송 한계(약 227 mm) 초과 — 끝 {box.length_mm - res.h_mm:.1f} mm는 물리적으로 스캔 불가",
+                            f"[F{box.index}] 스캐너 이송 한계({limit_lbl}) 초과 — 끝 {box.length_mm - res.h_mm:.1f} mm는 물리적으로 스캔 불가",
                         )
                     self.scanned_success_count += 1
                     self.frameScanned.emit(box.index, res, float(box.length_mm))
 
                 self._emit_prog(1.0, "스캔 완료")
-                self.finishedTask.emit(self.action, True, f"{total}개 프레임 스캔 완료", None)
+                if self.failed_frames:
+                    failed_lbl = ", ".join(f"F{fi}" for fi, _ in self.failed_frames)
+                    self.finishedTask.emit(
+                        self.action,
+                        self.scanned_success_count > 0,
+                        f"{self.scanned_success_count}/{total}개 프레임 스캔 완료 (실패 {len(self.failed_frames)}컷: {failed_lbl})",
+                        None,
+                    )
+                else:
+                    self.finishedTask.emit(self.action, True, f"{total}개 프레임 스캔 완료", None)
         except InterruptedError as exc:
+            if hasattr(self.scanner, "abort"):
+                try:
+                    self.scanner.abort()
+                    if hasattr(self.scanner, "wait_ready"):
+                        self.scanner.wait_ready(timeout_s=5.0, poll_interval_s=0.1)
+                except Exception:
+                    pass
             self.finishedTask.emit(self.action, False, str(exc), exc)
         except Exception as exc:
             if self.cancel_event.is_set():
@@ -1347,6 +1436,8 @@ class CoolscanMainWindow(QMainWindow):
         self._session_scan_success_count: int = 0
         self._current_batch_start_num: int = 1
         self._batch_scanned_indices: list[int] = []
+        self._batch_failed_reasons: dict[int, str] = {}
+        self._active_scanning_frame_index: Optional[int] = None
         self._pending_export_count: int = 0
         self._frame_start_nums: dict[int, int] = {}
 
@@ -1490,7 +1581,7 @@ class CoolscanMainWindow(QMainWindow):
         tb_lay.addWidget(self._chk_auto_preview)
 
         self._chk_sim = QCheckBox("시뮬레이션")
-        self._chk_sim.setToolTip("실기기/필름 없이 가상 6컷 필름으로 전체 기능을 테스트합니다.")
+        self._chk_sim.setToolTip("실기기/필름 없이 가상 필름으로 전체 기능을 테스트합니다.")
         self._chk_sim.toggled.connect(self._on_sim_toggled)
         tb_lay.addWidget(self._chk_sim)
 
@@ -1547,6 +1638,16 @@ class CoolscanMainWindow(QMainWindow):
         self._btn_auto_align.setToolTip("통스트립 프리뷰의 프레임 경계를 분석해 시작 오프셋과 피치를 자동 정렬합니다.")
         self._btn_auto_align.clicked.connect(self._on_auto_align_frames_clicked)
         row1a.addWidget(self._btn_auto_align)
+
+        self._combo_sim_adapter = QComboBox()
+        self._combo_sim_adapter.addItem("SA-21", "SA-21")
+        self._combo_sim_adapter.addItem("SA-30", "SA-30")
+        self._combo_sim_adapter.addItem("MA-21", "MA-21")
+        self._combo_sim_adapter.setFixedWidth(76)
+        self._combo_sim_adapter.setToolTip("시뮬레이션 모드에서 사용할 가상 어댑터를 선택합니다 (SA-21 6컷 / SA-30 36컷 롤 / MA-21 단일 슬라이드).")
+        self._combo_sim_adapter.setVisible(False)
+        self._combo_sim_adapter.currentIndexChanged.connect(self._on_sim_adapter_changed)
+        row1a.addWidget(self._combo_sim_adapter)
 
         row1a.addStretch(1)
         for z_txt, z_tip, z_w, z_arg in [
@@ -1803,6 +1904,15 @@ class CoolscanMainWindow(QMainWindow):
         self._btn_relayout.clicked.connect(lambda _=False: self._on_relayout_clicked())
         row2.addWidget(self._btn_relayout)
 
+        self._btn_toggle_contact_sheet = QPushButton("컨택트 시트")
+        self._btn_toggle_contact_sheet.setCheckable(True)
+        self._btn_toggle_contact_sheet.setStyleSheet("padding: 4px 8px;")
+        self._btn_toggle_contact_sheet.setToolTip("가로 스트립 파노라마 뷰와 6열 롤 컨택트 시트 그리드 뷰를 전환합니다.")
+        self._btn_toggle_contact_sheet.clicked.connect(
+            lambda checked: self._set_contact_sheet_view(bool(checked))
+        )
+        row2.addWidget(self._btn_toggle_contact_sheet)
+
         row2.addStretch(1)
         lay.addLayout(row2)
 
@@ -1823,7 +1933,18 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._strip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._strip_scroll.setWidget(self._strip_canvas)
-        lay.addWidget(self._strip_scroll, stretch=3)
+
+        self._contact_sheet = RollContactSheetWidget()
+        self._contact_sheet.frameSelected.connect(self._on_contact_sheet_frame_selected)
+        self._contact_sheet.frameDoubleClicked.connect(self._on_contact_sheet_frame_double_clicked)
+        self._contact_sheet.frameToggled.connect(self._on_contact_sheet_frame_toggled)
+        self._contact_sheet.selectAllRequested.connect(self._on_contact_sheet_select_all)
+        self._contact_sheet.selectFailedOnlyRequested.connect(self._on_contact_sheet_select_failed_only)
+
+        self._strip_view_stack = QStackedWidget()
+        self._strip_view_stack.addWidget(self._strip_scroll)
+        self._strip_view_stack.addWidget(self._contact_sheet)
+        lay.addWidget(self._strip_view_stack, stretch=3)
 
         # Compact per-frame Noritsu CMY·D & Rotation bar for selected strip cut
         self._strip_grade_bar = self._build_strip_grade_bar()
@@ -2664,8 +2785,10 @@ class CoolscanMainWindow(QMainWindow):
         self._combo_af_mode.setToolTip(
             "오토포커스(AF) 동작 모드:\n"
             "• 끄기: AF를 실행하지 않습니다.\n"
-            "• 홀더당 1회: 홀더 장착·프리뷰 후 첫 컷에서만 AF를 1회 실행하고 이후 컷은 초점을 유지해 시간을 절약합니다.\n"
-            "• 컷마다: 매 프레임 중앙에 AF를 수행합니다 (권장)."
+            "• 홀더당 1회: 홀더 장착·프리뷰 후 첫 컷에서만 AF를 1회 실행하고 이후 컷은 초점을 유지해 시간을 절약합니다. "
+            "(유리 압착 홀더 FH-869G/GR 권장 — 글래스리스 스트립·롤 SA-21/SA-30/FH-869S/FH-835S에서는 "
+            "컷별 필름 컬링으로 2번 컷 이후 초점 이탈·가로 흐림이 생길 수 있습니다.)\n"
+            "• 컷마다: 매 프레임 중앙에 AF를 수행합니다 (글래스리스·4000 DPI·롤 스캔 권장)."
         )
         self._combo_af_mode.currentIndexChanged.connect(self._on_af_mode_changed)
         af_row.addWidget(self._combo_af_mode, stretch=1)
@@ -2678,6 +2801,17 @@ class CoolscanMainWindow(QMainWindow):
         self._btn_refocus.clicked.connect(lambda _=False: self._on_refocus_clicked())
         af_row.addWidget(self._btn_refocus)
         f_scan.addRow(af_row)
+
+        self._lbl_af_warning = QLabel("")
+        self._lbl_af_warning.setWordWrap(True)
+        self._lbl_af_warning.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._lbl_af_warning.setStyleSheet(
+            "color: #f2c97d; background: rgba(242, 201, 125, 0.10); "
+            "border: 1px solid rgba(242, 201, 125, 0.35); border-radius: 4px; "
+            "padding: 4px 6px; font-size: 11px;"
+        )
+        self._lbl_af_warning.setVisible(False)
+        f_scan.addRow(self._lbl_af_warning)
 
         self._chk_frame_ae = QCheckBox("프레임 자동 AE 사용")
         self._chk_frame_ae.setToolTip(self._FRAME_AE_DEFAULT_TOOLTIP)
@@ -2792,11 +2926,25 @@ class CoolscanMainWindow(QMainWindow):
         self._btn_scan_batch.clicked.connect(self._on_scan_batch_clicked)
         v_run.addWidget(self._btn_scan_batch)
 
+        self._btn_retry_failed = QPushButton("실패 컷만 재스캔")
+        self._btn_retry_failed.setVisible(False)
+        self._btn_retry_failed.clicked.connect(self._on_retry_failed_clicked)
+        v_run.addWidget(self._btn_retry_failed)
+
+        run_ctrl_row = QHBoxLayout()
+        run_ctrl_row.setSpacing(5)
+        self._btn_pause_batch = QPushButton("일시정지")
+        self._btn_pause_batch.setEnabled(False)
+        self._btn_pause_batch.setToolTip("일괄 스캔 중 현재 컷 완료 후 작업을 일시정지하거나 재개합니다.")
+        self._btn_pause_batch.clicked.connect(self._on_pause_batch_clicked)
+        run_ctrl_row.addWidget(self._btn_pause_batch)
+
         self._btn_cancel = QPushButton("작업 중단")
         self._btn_cancel.setObjectName("dangerBtn")
         self._btn_cancel.setEnabled(False)
         self._btn_cancel.clicked.connect(self._on_cancel_clicked)
-        v_run.addWidget(self._btn_cancel)
+        run_ctrl_row.addWidget(self._btn_cancel)
+        v_run.addLayout(run_ctrl_row)
 
         self._chk_auto_eject = QCheckBox("일괄 스캔 완료 후 필름 자동 배출")
         self._chk_auto_eject.setChecked(False)
@@ -2887,6 +3035,18 @@ class CoolscanMainWindow(QMainWindow):
         ):
             w.setEnabled(not busy)
         self._btn_cancel.setEnabled(busy)
+        if hasattr(self, "_btn_retry_failed"):
+            self._btn_retry_failed.setEnabled(not busy)
+        if hasattr(self, "_btn_pause_batch"):
+            can_pause = bool(
+                busy
+                and self._worker is not None
+                and self._worker.action == "scan_frames"
+                and len(self._worker.frames) > 1
+            )
+            self._btn_pause_batch.setEnabled(can_pause)
+            if not busy:
+                self._btn_pause_batch.setText("일시정지")
         if busy:
             self._combo_multisampling.setEnabled(False)
             self._combo_dual_ev.setEnabled(False)
@@ -3026,11 +3186,19 @@ class CoolscanMainWindow(QMainWindow):
     def _on_refocus_clicked(self) -> None:
         self._reset_holder_af(log_msg=True)
 
+    def _is_glassless_multiframe_adapter(self) -> bool:
+        if self._is_ma21_adapter():
+            return False
+        adapter = self._active_adapter_label().strip().upper()
+        if "FH-869G" in adapter:
+            return False
+        return True
+
     def _update_af_ui(self) -> None:
         if hasattr(self, "_combo_af_mode"):
             self._combo_af_mode.setEnabled(not self._is_busy)
+        is_once = self._af_mode() == "once_per_holder"
         if hasattr(self, "_btn_refocus"):
-            is_once = self._af_mode() == "once_per_holder"
             self._btn_refocus.setEnabled(is_once and not self._is_busy)
             if is_once and self._holder_af_done:
                 self._btn_refocus.setToolTip("현재 홀더 초점 유지 중 — 클릭 시 다음 스캔에서 AF를 다시 실행합니다.")
@@ -3038,6 +3206,14 @@ class CoolscanMainWindow(QMainWindow):
                 self._btn_refocus.setToolTip(
                     "'홀더당 1회' AF 초점 캐시를 초기화해 다음 프리뷰/스캔에서 오토포커스(AF)를 다시 수행합니다."
                 )
+        if hasattr(self, "_lbl_af_warning"):
+            show_warn = is_once and self._is_glassless_multiframe_adapter()
+            if show_warn:
+                self._lbl_af_warning.setText(
+                    f"⚠ 글래스리스 어댑터({self._active_adapter_label()})는 컷마다 필름 컬링이 달라 "
+                    "2번 컷 이후 초점 이탈(가로 흐림)이 생길 수 있습니다. 4000 DPI·롤 스캔은 '컷마다' AF를 권장합니다."
+                )
+            self._lbl_af_warning.setVisible(show_warn)
 
     def _max_single_pass_mm(self) -> float:
         return float(
@@ -3128,6 +3304,8 @@ class CoolscanMainWindow(QMainWindow):
         self._worker.stripReady.connect(self._on_strip_ready)
         self._worker.yOffsetCalibrated.connect(self._on_y_offset_calibrated)
         self._worker.frameScanned.connect(self._on_frame_scanned)
+        self._worker.frameStarting.connect(self._on_frame_starting)
+        self._worker.frameFailed.connect(self._on_frame_failed)
         self._worker.framePreviewed.connect(self._on_frame_previewed)
         self._worker.finishedTask.connect(self._on_worker_finished)
         self._worker.cancelFailed.connect(self._log)
@@ -3207,6 +3385,8 @@ class CoolscanMainWindow(QMainWindow):
 
     def _on_sim_toggled(self, checked: bool) -> None:
         self._simulation_mode = checked
+        if hasattr(self, "_combo_sim_adapter"):
+            self._combo_sim_adapter.setVisible(bool(checked))
         self._last_film_ready = None
         self._pending_auto_preview = False
         self._connected_product = ""
@@ -3219,11 +3399,51 @@ class CoolscanMainWindow(QMainWindow):
         self._sync_ls9000_ui(auto_apply_holder_preset=False)
         self._sync_ma21_ui(auto_apply_preset=False)
         if checked:
-            self._set_status_indicator("시뮬레이션", "#22c55e", "시뮬레이션 모드 준비됨 (6컷 C-41 가상 필름)")
-            self._log("[모드 전환] 시뮬레이션 스캐너 활성화 (6컷 C-41 가상 필름)")
+            adapter = self._active_adapter_label()
+            if adapter == "SA-30":
+                max_slots = int(getattr(getattr(self._active_scanner(), "profile", None), "max_slots", 40) or 40)
+                self._set_status_indicator(
+                    f"시뮬레이션 · SA-30 ({max_slots}컷) · 필름 있음",
+                    "#22c55e",
+                    f"시뮬레이션 · SA-30 (36Strip · 최대 {max_slots}컷)",
+                )
+                self._log("[모드 전환] 시뮬레이션 스캐너 활성화 (SA-30 36컷 가상 롤 필름)")
+            else:
+                self._set_status_indicator("시뮬레이션", "#22c55e", "시뮬레이션 모드 준비됨 (6컷 C-41 가상 필름)")
+                self._log("[모드 전환] 시뮬레이션 스캐너 활성화 (6컷 C-41 가상 필름)")
         else:
             self._set_status_indicator("미연결", "#64748b", "실기기 모드 (스캐너 미연결)")
             self._log("[모드 전환] 실기기 모드 (USB / FireWire)")
+
+    def _on_sim_adapter_changed(self, _index: int = 0) -> None:
+        if not hasattr(self, "_combo_sim_adapter"):
+            return
+        model = str(self._combo_sim_adapter.currentData() or "SA-21")
+        if hasattr(self.sim_scanner, "set_adapter_model"):
+            self.sim_scanner.set_adapter_model(model, roll_frames=36)
+        if not self._simulation_mode:
+            return
+        self._connected_adapter = self.sim_scanner.display_adapter_name()
+        self._clear_film_session_state()
+        self._sync_panorama_limits()
+        self._sync_y_offset_ui_for_scanner()
+        self._update_multisampling_ui()
+        self._sync_ls9000_ui(auto_apply_holder_preset=False)
+        self._sync_ma21_ui(auto_apply_preset=True)
+        if model == "SA-30":
+            max_slots = int(getattr(getattr(self.sim_scanner, "profile", None), "max_slots", 40) or 40)
+            self._set_status_indicator(
+                f"시뮬레이션 · SA-30 ({max_slots}컷) · 필름 있음",
+                "#22c55e",
+                f"시뮬레이션 · SA-30 (36Strip · 최대 {max_slots}컷)",
+            )
+            self._log("[시뮬레이션] 가상 어댑터 전환: SA-30 (36컷 롤)")
+        elif model == "MA-21":
+            self._set_status_indicator("시뮬레이션 · 필름 있음", "#22c55e", "시뮬레이션 · MA-21")
+            self._log("[시뮬레이션] 가상 어댑터 전환: MA-21 (단일 슬라이드)")
+        else:
+            self._set_status_indicator("시뮬레이션", "#22c55e", "시뮬레이션 모드 준비됨 (6컷 C-41 가상 필름)")
+            self._log("[시뮬레이션] 가상 어댑터 전환: SA-21 (6컷 스트립)")
 
     def _on_startup_auto_connect(self) -> None:
         if self._simulation_mode or (self._worker and self._worker.isRunning()):
@@ -3276,6 +3496,14 @@ class CoolscanMainWindow(QMainWindow):
         mode_txt = "시뮬레이션" if self._simulation_mode else "연결됨"
         dot_color = "#22c55e" if ready_sense.is_ok else "#f59e0b"
         detail = ready_sense.summary_ko() if not ready_sense.is_ok else "필름 준비됨"
+        if str(adapter_model or "").strip().upper() == "SA-30":
+            max_slots = int(getattr(getattr(self._active_scanner(), "profile", None), "max_slots", 40) or 40)
+            self._set_status_indicator(
+                f"{mode_txt} · SA-30 ({max_slots}컷) · {film_txt}",
+                dot_color,
+                f"{product} · SA-30 (36Strip · 최대 {max_slots}컷) ({detail})",
+            )
+            return
         self._set_status_indicator(
             f"{mode_txt} · {film_txt}",
             dot_color,
@@ -3399,6 +3627,14 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_cut_raw_cache.clear()
         self._frame_scanned_geom.clear()
         self._pending_scan_geom.clear()
+        self._batch_failed_reasons.clear()
+        self._active_scanning_frame_index = None
+        if hasattr(self, "_btn_retry_failed"):
+            self._btn_retry_failed.setVisible(False)
+        if hasattr(self, "_contact_sheet"):
+            self._contact_sheet.set_overview_image(None, self._strip_len_mm, self._strip_height_mm)
+            if not self._is_sa30_adapter():
+                self._set_contact_sheet_view(False)
         self._strip_len_mm = (
             round(self._max_single_pass_mm(), 2)
             if self._is_ma21_adapter()
@@ -3561,13 +3797,22 @@ class CoolscanMainWindow(QMainWindow):
         if hasattr(self, "_chk_safe_slot_preview"):
             self._chk_safe_slot_preview.setVisible(not is_ls9000)
         if hasattr(self, "_btn_scan_strip"):
-            self._btn_scan_strip.setText(
-                "홀더 전체 프리뷰 스캔 (LS-9000)" if is_ls9000 else "통스트립 프리뷰 스캔 (100 DPI)"
-            )
+            if is_ls9000:
+                self._btn_scan_strip.setText("홀더 전체 프리뷰 스캔 (LS-9000)")
+            elif self._is_sa30_adapter():
+                self._btn_scan_strip.setText("롤 프리뷰 스캔 (SA-30)")
+            else:
+                self._btn_scan_strip.setText("통스트립 프리뷰 스캔 (100 DPI)")
         if hasattr(self, "_btn_diag"):
-            self._btn_diag.setText("홀더/장치 진단" if is_ls9000 else "SA-21 진단")
+            if is_ls9000:
+                self._btn_diag.setText("홀더/장치 진단")
+            elif self._is_sa30_adapter():
+                self._btn_diag.setText("SA-30 진단")
+            else:
+                self._btn_diag.setText("SA-21 진단")
         self._update_scan_speed_ui()
         self._update_window_title()
+        self._update_af_ui()
         if not is_ls9000:
             return
 
@@ -3603,6 +3848,11 @@ class CoolscanMainWindow(QMainWindow):
             return True
         return bool(getattr(self._active_scanner(), "is_single_slide_adapter", False))
 
+    def _is_sa30_adapter(self) -> bool:
+        if str(self._connected_adapter or "").strip().upper() == "SA-30":
+            return True
+        return bool(getattr(self._active_scanner(), "is_sa30_adapter", False))
+
     def _apply_ma21_single_slide_preset(self) -> None:
         """MA-21 단일 슬라이드 마운트 캐비티(37.84×25.06mm) 중앙에 36.0×24.0mm 1컷을 배치합니다."""
         single_max = self._max_single_pass_mm()
@@ -3634,12 +3884,14 @@ class CoolscanMainWindow(QMainWindow):
             if is_ma21:
                 self._btn_scan_strip.setText("슬라이드 프리뷰 스캔")
             elif not is_ls9000:
-                self._btn_scan_strip.setText("통스트립 프리뷰 스캔 (100 DPI)")
+                self._btn_scan_strip.setText(
+                    "롤 프리뷰 스캔 (SA-30)" if self._is_sa30_adapter() else "통스트립 프리뷰 스캔 (100 DPI)"
+                )
         if hasattr(self, "_btn_diag"):
             if is_ma21:
                 self._btn_diag.setText("MA-21 진단")
             elif not is_ls9000:
-                self._btn_diag.setText("SA-21 진단")
+                self._btn_diag.setText("SA-30 진단" if self._is_sa30_adapter() else "SA-21 진단")
         if hasattr(self, "_btn_eject"):
             self._btn_eject.setVisible(not is_ma21)
             if is_ma21:
@@ -3682,6 +3934,7 @@ class CoolscanMainWindow(QMainWindow):
         self._sync_persist_strip_lock_ui()
         self._sync_spectral_ui()
         self._update_window_title()
+        self._update_af_ui()
 
         if not is_ma21:
             return
@@ -3977,8 +4230,13 @@ class CoolscanMainWindow(QMainWindow):
         self._spin_flen.setValue(flen)
         self._spin_flen.blockSignals(False)
         full_h = round(self._strip_height_mm, 2)
+        max_xpan = (
+            min(22, max(3, int(max(0.0, self._strip_len_mm - start) // pitch) + 1))
+            if (self._is_sa30_adapter() and self._strip_len_mm > 260.0)
+            else 3
+        )
         boxes: list[FrameBox] = []
-        for i in range(3):
+        for i in range(max_xpan):
             y0 = round(start + i * pitch, 2)
             if y0 + flen > self._strip_len_mm:
                 break
@@ -4006,7 +4264,13 @@ class CoolscanMainWindow(QMainWindow):
         is_ls9000 = self._scanner_model_key(self._active_scanner()) == "LS-9000"
         adapter_lbl = self._active_adapter_label()
         if self._is_panorama_mode_enabled():
-            range_desc = f"{adapter_lbl} 홀더 범위 내" if is_ls9000 else "SA-21 6슬롯 범위 내"
+            if is_ls9000:
+                range_desc = f"{adapter_lbl} 홀더 범위 내"
+            elif self._is_sa30_adapter():
+                max_slots = int(getattr(getattr(self._active_scanner(), "profile", None), "max_slots", 40) or 40)
+                range_desc = f"SA-30 {max_slots}슬롯 범위 내"
+            else:
+                range_desc = "SA-21 6슬롯 범위 내"
             QMessageBox.warning(
                 self,
                 "파노라마 길이 제한",
@@ -4159,9 +4423,73 @@ class CoolscanMainWindow(QMainWindow):
         if btn is not None:
             btn.setText(f"{int(round(zoom * 100))}%")
 
+    def _run_sa30_auto_roll_index(self) -> None:
+        if self._raw_strip_result is None:
+            return
+        landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
+        scanner = self._active_scanner()
+        max_slots = int(getattr(getattr(scanner, "profile", None), "max_slots", 40) or 40)
+        film_type = str(self._combo_film_type.currentData()) if hasattr(self, "_combo_film_type") else "color_negative"
+        pos_u8 = (
+            self._strip_base_disp_u8
+            if (self._effective_strip_show_positive() and self._strip_base_disp_u8 is not None)
+            else None
+        )
+        raw_pitch = float(self._spin_pitch.value())
+        raw_flen = float(self._spin_flen.value())
+        # SA-30 is strictly a 35mm roll adapter; ignore leftover medium-format/XPan QSettings
+        eff_base_pitch = raw_pitch if 20.0 <= raw_pitch <= 42.0 else 38.0
+        eff_frame_len = raw_flen if 18.0 <= raw_flen <= 40.0 else 36.0
+        det = detect_roll_frames(
+            landscape_rgb,
+            strip_length_mm=float(self._strip_len_mm),
+            strip_height_mm=float(self._strip_height_mm),
+            film_type=film_type,
+            base_pitch_mm=eff_base_pitch,
+            frame_length_mm=eff_frame_len,
+            max_frames=max_slots,
+            locked_calibration=self._strip_locked_cal,
+            positive_preview_u8=pos_u8,
+        )
+        boxes = [
+            FrameBox(
+                index=c.index,
+                y_mm=c.y_mm,
+                length_mm=c.length_mm,
+                x_mm=c.x_mm,
+                height_mm=c.height_mm,
+                enabled=c.enabled,
+            )
+            for c in det.frames
+        ]
+        self._spin_offset.blockSignals(True)
+        self._spin_offset.setValue(round(det.start_mm, 2))
+        self._spin_offset.blockSignals(False)
+        self._spin_pitch.blockSignals(True)
+        self._spin_pitch.setValue(round(det.pitch_mm, 2))
+        self._spin_pitch.blockSignals(False)
+        if det.frames:
+            self._spin_flen.blockSignals(True)
+            self._spin_flen.setValue(round(det.frames[0].length_mm, 2))
+            self._spin_flen.blockSignals(False)
+        self._strip_canvas.set_frames(boxes, select_idx=0 if boxes else -1)
+        if det.detected_count > 6:
+            self._set_contact_sheet_view(True)
+        self._log(
+            f"[SA-30 롤 인덱싱] {det.detected_count}컷 자동 검출 "
+            f"(시작 {det.start_mm:.2f} mm · 피치 {det.pitch_mm:.2f} mm · 필름 끝 {det.film_end_mm:.1f} mm)"
+        )
+
     def _on_auto_align_frames_clicked(self) -> None:
         if self._raw_strip_result is None:
             QMessageBox.information(self, "프리뷰 필요", "먼저 '통스트립 프리뷰 스캔'을 실행해 주세요.")
+            return
+        if (
+            self._is_sa30_adapter()
+            and self._scanner_model_key(self._active_scanner()) != "LS-9000"
+            and not (len(self._strip_canvas.frames) == 1 and float(self._spin_flen.value()) > 55.0)
+        ):
+            self._run_sa30_auto_roll_index()
             return
         landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
         raw_arr = (
@@ -4776,6 +5104,83 @@ class CoolscanMainWindow(QMainWindow):
             self._apply_strip_frame_overlays()
         else:
             self._sync_strip_annotations()
+        self._sync_contact_sheet()
+
+    def _set_contact_sheet_view(self, enabled: bool) -> None:
+        if not hasattr(self, "_strip_view_stack"):
+            return
+        use_sheet = bool(enabled)
+        self._strip_view_stack.setCurrentIndex(1 if use_sheet else 0)
+        btn = getattr(self, "_btn_toggle_contact_sheet", None)
+        if btn is not None:
+            btn.blockSignals(True)
+            btn.setChecked(use_sheet)
+            btn.setText("스트립 뷰" if use_sheet else "컨택트 시트")
+            btn.blockSignals(False)
+        if use_sheet:
+            self._sync_contact_sheet()
+
+    def _sync_contact_sheet(self) -> None:
+        sheet = getattr(self, "_contact_sheet", None)
+        if sheet is None:
+            return
+        scanned_set = set(self._scanned_frames.keys()) - set(self._preview_only_frames)
+        sheet.set_frames(
+            self._strip_canvas.frames,
+            selected_idx=self._strip_canvas.selected_idx,
+            scanned_indices=scanned_set,
+            failed_reasons=self._batch_failed_reasons,
+            active_frame_index=self._active_scanning_frame_index,
+            single_pass_max_mm=self._max_single_pass_mm(),
+        )
+
+    def _sync_retry_failed_button(self) -> None:
+        btn = getattr(self, "_btn_retry_failed", None)
+        if btn is None:
+            return
+        n_fail = len(self._batch_failed_reasons)
+        if n_fail > 0:
+            btn.setText(f"실패 컷만 재스캔 ({n_fail}컷)")
+            btn.setVisible(True)
+        else:
+            btn.setVisible(False)
+
+    def _on_contact_sheet_frame_selected(self, idx: int) -> None:
+        if self._is_busy or not (0 <= idx < len(self._strip_canvas.frames)):
+            return
+        self._strip_canvas.selected_idx = idx
+        self._strip_canvas.update()
+        self._contact_sheet.set_selected_index(idx)
+        self._on_canvas_frame_selected(idx)
+
+    def _on_contact_sheet_frame_double_clicked(self, idx: int) -> None:
+        if self._is_busy or not (0 <= idx < len(self._strip_canvas.frames)):
+            return
+        self._on_contact_sheet_frame_selected(idx)
+        self._on_canvas_frame_double_clicked(idx)
+
+    def _on_contact_sheet_frame_toggled(self, idx: int, enabled: bool) -> None:
+        if self._is_busy or not (0 <= idx < len(self._strip_canvas.frames)):
+            return
+        self._strip_canvas.frames[idx].enabled = bool(enabled)
+        self._strip_canvas.update()
+        self._refresh_frame_list(update_overlays=False)
+
+    def _on_contact_sheet_select_all(self, checked: bool) -> None:
+        if self._is_busy:
+            return
+        for f in self._strip_canvas.frames:
+            f.enabled = bool(checked)
+        self._strip_canvas.update()
+        self._refresh_frame_list(update_overlays=False)
+
+    def _on_contact_sheet_select_failed_only(self) -> None:
+        if self._is_busy or not self._batch_failed_reasons:
+            return
+        for f in self._strip_canvas.frames:
+            f.enabled = f.index in self._batch_failed_reasons
+        self._strip_canvas.update()
+        self._refresh_frame_list(update_overlays=False)
 
     # --- Strip Overview Render ---
 
@@ -4862,8 +5267,10 @@ class CoolscanMainWindow(QMainWindow):
                 self._log(f"통스트립 전체 프리뷰 + 선단 보강 스캔 시작 (100 DPI){mode_suffix}...")
             else:
                 self._log(f"통스트립 전체 프리뷰 스캔 시작 (100 DPI){mode_suffix}...")
-            full_strip_len = float(
-                getattr(self._active_scanner(), "strip_length_mm", 232.0)
+            full_strip_len = (
+                float(getattr(self._active_scanner(), "strip_length_mm", 232.0))
+                if (((not is_ma21) and self._roll_full_preview_enabled()) or not self._roll_sections_supported())
+                else 232.0
             )
         self._start_worker(
             "strip_overview",
@@ -5039,6 +5446,14 @@ class CoolscanMainWindow(QMainWindow):
             want_zoom = self._strip_len_mm / 300.0
             if self._strip_canvas.zoom_level() < want_zoom:
                 self._adjust_strip_zoom(want_zoom / max(1e-6, self._strip_canvas.zoom_level()))
+        if (
+            self._is_sa30_adapter()
+            and (not is_ls9000)
+            and (not is_ma21)
+            and self._roll_section_idx == 0
+            and self._strip_len_mm > 350.0
+        ):
+            self._run_sa30_auto_roll_index()
 
     def _active_film_type(self) -> str:
         if hasattr(self, "_combo_film_type") and self._combo_film_type.currentData():
@@ -5520,6 +5935,12 @@ class CoolscanMainWindow(QMainWindow):
             length_mm=self._raw_strip_result.h_mm,
             height_mm=self._strip_height_mm,
         )
+        if hasattr(self, "_contact_sheet"):
+            self._contact_sheet.set_overview_image(
+                disp,
+                strip_length_mm=self._raw_strip_result.h_mm,
+                strip_height_mm=self._strip_height_mm,
+            )
         self._sync_strip_annotations()
 
     # --- High-Res Frame Scanning ---
@@ -5640,7 +6061,53 @@ class CoolscanMainWindow(QMainWindow):
             return
         self._last_task_is_batch = True
         self._log(f"일괄 스캔 시작: {len(targets)}컷 선택됨")
-        self._start_worker("scan_frames", frames=targets, cfg=self._gather_scan_cfg())
+        if len(targets) > 1 and self._af_mode() == "once_per_holder" and self._is_glassless_multiframe_adapter():
+            self._log(
+                f"[주의] 글래스리스 환경({self._active_adapter_label()})에서 '홀더당 1회' AF로 "
+                f"{len(targets)}컷 일괄 스캔을 진행합니다. 컷별 필름 컬링으로 2번 컷 이후 초점 이탈(가로 흐림)이 "
+                "발생할 수 있으니 4000 DPI·롤 스캔은 '컷마다' AF를 권장합니다."
+            )
+        cfg = self._gather_scan_cfg()
+        cfg["smart_recovery"] = bool(self._is_sa30_adapter() or len(targets) > 6)
+        self._start_worker("scan_frames", frames=targets, cfg=cfg)
+
+    def _on_frame_starting(self, frame_index: int, _pos: int, _total: int) -> None:
+        self._active_scanning_frame_index = frame_index
+        if hasattr(self, "_contact_sheet"):
+            self._contact_sheet.set_active_frame(frame_index)
+
+    def _on_frame_failed(self, frame_index: int, reason: str) -> None:
+        self._batch_failed_reasons[frame_index] = reason
+        if hasattr(self, "_contact_sheet"):
+            self._contact_sheet.mark_frame_status(frame_index, "failed", reason)
+        self._sync_retry_failed_button()
+        self._log(f"[롤 스캔 실패/건너뜀] F{frame_index}: {reason}")
+
+    def _on_pause_batch_clicked(self) -> None:
+        if self._worker is None or not self._worker.isRunning():
+            return
+        if self._worker.is_paused():
+            self._worker.resume()
+            self._btn_pause_batch.setText("일시정지")
+            self._log("[일괄 스캔] 재개 요청됨")
+        else:
+            self._worker.pause()
+            self._btn_pause_batch.setText("재개")
+            self._log("[일괄 스캔] 현재 컷 완료 후 일시정지됩니다...")
+
+    def _on_retry_failed_clicked(self) -> None:
+        if not self._batch_failed_reasons:
+            return
+        targets = [f for f in self._strip_canvas.frames if f.index in self._batch_failed_reasons]
+        if not targets:
+            return
+        if not self._validate_frame_lengths(targets):
+            return
+        self._last_task_is_batch = True
+        self._log(f"실패 컷 재스캔 시작: {', '.join(f'F{f.index}' for f in targets)}")
+        cfg = self._gather_scan_cfg()
+        cfg["smart_recovery"] = True
+        self._start_worker("scan_frames", frames=targets, cfg=cfg)
 
     def _on_cancel_clicked(self) -> None:
         if self._worker and self._worker.isRunning():
@@ -5695,6 +6162,10 @@ class CoolscanMainWindow(QMainWindow):
         self._frame_start_nums[frame_index] = self._current_batch_start_num
         self._session_scan_success_count += 1
         self._batch_scanned_indices.append(frame_index)
+        self._batch_failed_reasons.pop(frame_index, None)
+        if hasattr(self, "_contact_sheet"):
+            self._contact_sheet.mark_frame_status(frame_index, "done")
+        self._sync_retry_failed_button()
 
         if not (self._last_task_is_batch and self._tabs.currentIndex() == 0):
             self._refresh_dev_frame_combo(select_frame_index=frame_index)
@@ -5780,7 +6251,11 @@ class CoolscanMainWindow(QMainWindow):
     def _on_worker_finished(self, action: str, ok: bool, msg: str, error: object) -> None:
         was_batch = self._last_task_is_batch
         self._last_task_is_batch = False
+        self._active_scanning_frame_index = None
+        if hasattr(self, "_contact_sheet"):
+            self._contact_sheet.set_active_frame(None)
         self._set_busy(False)
+        self._sync_retry_failed_button()
         self._lbl_progress.setText(msg)
         self._lbl_progress.setToolTip(msg)
         self._log(msg)

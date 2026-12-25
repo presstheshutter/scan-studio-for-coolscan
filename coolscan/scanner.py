@@ -76,6 +76,22 @@ ADAPTER_MAP = {
 }
 
 
+def _match_adapter_code(tail: str, pdata: bytes, allow_substring: bool = True) -> str:
+    """Match VPD adapter string preferring longest exact/prefix keys so '36Strip' wins over '6Strip'."""
+    keys = sorted((k for k in ADAPTER_MAP if k != "SL-1"), key=lambda k: (-len(k), k))
+    for key in keys:
+        if tail == key:
+            return key
+    for key in keys:
+        if tail.startswith(key):
+            return key
+    if allow_substring:
+        for key in keys:
+            if key.encode("ascii") in pdata:
+                return key
+    return ""
+
+
 def _decode_ls9000_holder(page_code: Optional[int], raw_text: str) -> tuple[str, str]:
     """Map LS-9000 holder VPD (0x10..0x1F) string and page code to canonical Nikon holder model."""
     text = (raw_text or "").strip()
@@ -514,6 +530,14 @@ class AdapterInfo:
         return self.model == "SA-21"
 
     @property
+    def is_sa30(self) -> bool:
+        return self.model == "SA-30"
+
+    @property
+    def is_strip_feeder(self) -> bool:
+        return self.model in ("SA-21", "SA-30")
+
+    @property
     def is_present(self) -> bool:
         return self.model not in ("NONE", "UNKNOWN", "")
 
@@ -613,6 +637,22 @@ class CoolscanScanner:
         if self.profile.model_key == "LS-9000" or self._adapter is None:
             return False
         return self._adapter.model == "MA-21" or self._adapter.raw_code == "Mount"
+
+    @property
+    def is_sa30_adapter(self) -> bool:
+        """Return True when SA-30 36-frame roll film adapter ('36Strip') is attached."""
+        if self.profile.model_key == "LS-9000" or self._adapter is None:
+            return False
+        return self._adapter.model == "SA-30" or self._adapter.raw_code == "36Strip"
+
+    @property
+    def is_strip_feeder_adapter(self) -> bool:
+        """Return True for SA-21 or SA-30 motorized 35mm strip/roll feeders."""
+        if self.profile.model_key == "LS-9000" or self.is_single_slide_adapter:
+            return False
+        if self._adapter is None:
+            return True
+        return self._adapter.is_strip_feeder
 
     @property
     def supports_roll_sections(self) -> bool:
@@ -721,10 +761,13 @@ class CoolscanScanner:
 
     @property
     def strip_length_mm(self) -> float:
-        """Usable strip/holder length along feed axis (MA-21 single slide; 232mm for SA-21; holder-specific for LS-9000)."""
+        """Usable strip/holder length along feed axis (MA-21 single slide; 232mm for SA-21; dynamic for SA-30; holder-specific for LS-9000)."""
         if self.is_single_slide_adapter:
             return self.max_single_pass_mm
         if self.profile.model_key != "LS-9000":
+            if self.is_sa30_adapter or int(self.profile.max_slots) > 6:
+                slots = max(6, int(self.profile.max_slots))
+                return round(slots * self.profile.slot_pitch_mud * 25.4 / max(1, self.profile.mud), 2)
             return 232.0
         max_y_mm = round(self._max_y_span_mud() * 25.4 / max(1, self.profile.mud), 2)
         holder = self._adapter.model if self._adapter is not None else ""
@@ -1029,6 +1072,7 @@ class CoolscanScanner:
                 supported.append(p)
 
         detected_code = ""
+        vpd01_matched = False
         loader_model = ""
         holder_pages: dict[int, str] = {}
         for p in supported:
@@ -1043,12 +1087,15 @@ class CoolscanScanner:
                         loader_model = "SL-1"
                     if 0x10 <= p <= 0x1F:
                         holder_pages[p] = tail
-                    for key in ADAPTER_MAP:
-                        if key == "SL-1":
-                            continue
-                        if tail.startswith(key) or key.encode("ascii") in pdata:
-                            detected_code = key
-                            break
+                    if p == 0x01:
+                        m = _match_adapter_code(tail, pdata, allow_substring=True)
+                        if m:
+                            detected_code = m
+                            vpd01_matched = True
+                    elif not vpd01_matched and (p == 0xC0 or not detected_code):
+                        m = _match_adapter_code(tail, pdata, allow_substring=(p == 0xC0))
+                        if m:
+                            detected_code = m
 
         if self.profile.model_key == "LS-9000" or loader_model == "SL-1" or holder_pages:
             preferred_page: Optional[int] = None
@@ -1100,6 +1147,12 @@ class CoolscanScanner:
             vpd_pages=pages,
         )
         self._adapter = info
+        c1_data = pages.get(0xC1, b"")
+        if len(c1_data) > 74 and 1 <= c1_data[74] <= 40:
+            if info.is_sa30 or info.is_sa21:
+                self.profile.max_slots = int(c1_data[74])
+        elif info.is_sa30 and self.profile.max_slots <= 6:
+            self.profile.max_slots = 40
         return info
 
     def _ensure_profile(self) -> ScannerProfile:
@@ -2431,6 +2484,15 @@ class CoolscanScanner:
             (sense.sense_key == 0x02 and sense.asc == 0x3A)
             or (sense.sense_key == 0x09 and sense.asc == 0x80 and sense.ascq in (0x01, 0x02))
             or (sense.sense_key == 0x03 and sense.asc == 0x3B and sense.ascq in (0x00, 0x0E))
+        )
+
+    @staticmethod
+    def _is_roll_trailer_sense(sense: SenseInfo) -> bool:
+        """Return True when SA-30 roll scan/overview reaches trailer end or media exhaustion."""
+        return (
+            CoolscanScanner._is_end_of_film_sense(sense)
+            or sense.sense_key == 0x03
+            or (sense.sense_key == 0x02 and sense.asc in (0x04, 0x3A))
         )
 
     def _read_scan_lines_28_two_line(
@@ -5554,15 +5616,18 @@ class CoolscanScanner:
             # Try continuous 97-DPI strip scan (0xE0/0xB4 -> 0xC1 -> scan_kind=0x02)
             # SA-30 롤 전체 고속 프리뷰: 연속 프리뷰 창 길이를 전체 슬롯(최대 40컷)으로 늘린다.
             # 펌웨어가 긴 창을 거부하면 표준 길이(~303mm)로 재시도하고 이후에는 표준 길이만 쓴다.
+            is_sa30_roll = bool(self.is_sa30_adapter or self.supports_roll_sections)
             roll_full_h_mud = 0
             if (
-                roll_full_preview
+                (roll_full_preview or float(length_mm) > 350.0)
                 and use_continuous
                 and roll_origin_mud is None
                 and self.supports_roll_sections
                 and not self._roll_full_preview_unsupported
             ):
                 roll_full_h_mud = int(self.profile.max_slots) * int(self.profile.slot_pitch_mud)
+            b4_init_timeout_s = 60.0 if roll_full_h_mud else 30.0
+            b4_wait_timeout_s = 180.0 if roll_full_h_mud else 15.0
 
             if use_continuous and roll_origin_mud is None:
                 cont_done = False
@@ -5571,10 +5636,10 @@ class CoolscanScanner:
                     is_ved = self.profile.model_key in ("LS-50", "LS-5000")
                     cont_dpi = _VED_OVERVIEW_DPI
                     cont_pitch = max(1, self.profile.mud // cont_dpi)
+                    cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
                     if is_ved:
                         cont_lw = _VED_OVERVIEW_WIDTH_PX
                         cont_w_mud = self.profile.max_x_mud
-                        cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
                         cont_line_bytes = _VED_OVERVIEW_LINE_BYTES
                         chunk_bytes = 131072
                         line_pitch_mud = (
@@ -5585,7 +5650,6 @@ class CoolscanScanner:
                     else:
                         cont_lw = max(2, (self.profile.max_x_mud // cont_pitch) & ~1)
                         cont_w_mud = self.profile.max_x_mud
-                        cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
                         cont_line_bytes = cont_lw * 3 * 2
                         chunk_bytes = cont_lw * 64 * 3 * 2
                         line_pitch_mud = cont_pitch + 1
@@ -5637,7 +5701,7 @@ class CoolscanScanner:
                             s_c1 = self.vendor_trigger_c1()
                             s_c1_str = s_c1.summary_ko()
                             if s_c1.is_ok or s_c1.is_busy_warming_up:
-                                self.wait_ready(timeout_s=30.0, poll_interval_s=0.05, cancel_event=cancel_event)
+                                self.wait_ready(timeout_s=b4_init_timeout_s, poll_interval_s=0.05, cancel_event=cancel_event)
                         self._log_debug("scan_strip_overview_b4", {
                             "model": self.profile.model_key,
                             "attempt": cont_attempt,
@@ -5771,6 +5835,7 @@ class CoolscanScanner:
                         buf = bytearray()
                         read_chunks = 0
                         last_read_sense: Optional[SenseInfo] = None
+                        trailer_reached = False
                         t_read0 = time.perf_counter()
                         while len(buf) < total_bytes:
                             if cancel_event is not None and cancel_event.is_set():
@@ -5785,6 +5850,9 @@ class CoolscanScanner:
                             last_read_sense = s_r
                             if d:
                                 buf.extend(d)
+                            if (not s_r.is_ok and self._is_roll_trailer_sense(s_r)) or (len(d) == 0 and len(buf) > 0):
+                                trailer_reached = True
+                                break
                             if not s_r.is_ok or len(d) == 0:
                                 break
                             if progress_cb:
@@ -5798,6 +5866,9 @@ class CoolscanScanner:
                             gw1_info = f"res={gx_res}x{gy_res}, off=({gx_off},{gy_off}), size=({gw_mud}x{gh_mud})"
 
                         self._log_debug("scan_strip_overview_ved97", {
+                            "is_sa30_roll": is_sa30_roll,
+                            "cont_h_mud": cont_h_mud,
+                            "trailer_reached": trailer_reached,
                             "expected_bytes": total_bytes,
                             "received_bytes": len(buf),
                             "mod_1024": len(buf) % 1024,
@@ -5848,6 +5919,7 @@ class CoolscanScanner:
                                 w_mm=full_rgb.shape[1] * cont_pitch * 25.4 / self.profile.mud,
                                 h_mm=full_rgb.shape[0] * line_pitch_mud * 25.4 / self.profile.mud,
                                 elapsed_s=time.perf_counter() - t0,
+                                roll_trailer_reached=bool(trailer_reached),
                             )
                 except InterruptedError:
                     raise
@@ -5878,9 +5950,11 @@ class CoolscanScanner:
                             s_b4_off_str = s_b4_off.summary_ko()
                             s_c1_off = self.vendor_trigger_c1()
                             s_c1_off_str = s_c1_off.summary_ko()
-                            # 롤 전체 프리뷰는 최대 ~1.5m를 되감으므로 원점 복귀 대기를 넉넉히 둔다
+                            # 롤 전체 프리뷰는 최대 ~1.5m를 되감으므로 원점 복귀 대기를 넉넉히 두면서 사용자 취소도 즉시 반영한다
                             s_post = self.wait_ready(
-                                timeout_s=180.0 if roll_full_h_mud else 15.0, poll_interval_s=0.05
+                                timeout_s=b4_wait_timeout_s,
+                                poll_interval_s=0.05,
+                                cancel_event=None if (cancel_event and cancel_event.is_set()) else cancel_event,
                             )
                             post_tur_str = s_post.summary_ko()
                         except self.ScannerSenseError as exc:
@@ -5945,6 +6019,7 @@ class CoolscanScanner:
                     })
 
                 rgb_parts: list[np.ndarray] = []
+                slot_trailer_reached = False
                 for ti in range(n_slots):
                     if roll_origin_mud is not None:
                         ty_mud, _, _ = self._encode_transport_origin(
@@ -5988,7 +6063,11 @@ class CoolscanScanner:
                             t_rgb = t_rgb[: max(2, min(int(t_rgb.shape[0]), keep_px))]
                         rgb_parts.append(t_rgb)
                     except self.ScannerSenseError as exc:
-                        if ti >= 1 and self._is_end_of_film_sense(exc.sense):
+                        if ti >= 1 and (
+                            self._is_end_of_film_sense(exc.sense)
+                            or (is_sa30_roll and self._is_roll_trailer_sense(exc.sense))
+                        ):
+                            slot_trailer_reached = True
                             break
                         if roll_origin_mud is not None and self._is_end_of_film_sense(exc.sense):
                             raise RuntimeError(
@@ -6018,6 +6097,7 @@ class CoolscanScanner:
                     w_mm=actual_w_mm,
                     h_mm=actual_h_mm,
                     elapsed_s=time.perf_counter() - t0,
+                    roll_trailer_reached=bool(slot_trailer_reached),
                 )
                 self._last_overview_result = final_res
                 return final_res
@@ -6080,3 +6160,4 @@ class ScanResult:
     dual_exposure_ev: float = 0.0
     dual_exposure_info: Optional[dict] = None
     film_ejected_after_overview: bool = False
+    roll_trailer_reached: bool = False
