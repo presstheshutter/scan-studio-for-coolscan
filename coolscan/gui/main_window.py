@@ -43,6 +43,7 @@ from PyQt5.QtWidgets import (
     QSlider,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QTabWidget,
     QTextBrowser,
     QVBoxLayout,
@@ -52,6 +53,7 @@ from PyQt5.QtWidgets import (
 from .. import __version__
 from ..panorama import estimate_ls9000_panorama_tile_count, estimate_panorama_tile_count
 from ..roll_scan import detect_roll_frames, run_batch_frame_with_retry
+from .roll_contact_sheet import RollContactSheetWidget
 from ..processing import (
     RenderParams,
     _is_positive_film,
@@ -459,6 +461,7 @@ class ScanWorker(QThread):
     stripReady = pyqtSignal(object)
     yOffsetCalibrated = pyqtSignal(object, float, int)
     frameScanned = pyqtSignal(int, object, float)
+    frameStarting = pyqtSignal(int, int, int)
     frameFailed = pyqtSignal(int, str)
     framePreviewed = pyqtSignal(int, object, float)
     finishedTask = pyqtSignal(str, bool, str, object)
@@ -480,11 +483,23 @@ class ScanWorker(QThread):
         self.scan_cfg = scan_cfg or {}
         self.usb_lock = usb_lock
         self.cancel_event = threading.Event()
+        self._pause_event = threading.Event()
+        self._pause_event.set()
         self.scanned_success_count: int = 0
         self.failed_frames: list[tuple[int, str]] = []
 
+    def pause(self) -> None:
+        self._pause_event.clear()
+
+    def resume(self) -> None:
+        self._pause_event.set()
+
+    def is_paused(self) -> bool:
+        return not self._pause_event.is_set()
+
     def cancel(self) -> None:
         self.cancel_event.set()
+        self._pause_event.set()
         try:
             self.scanner.cancel_pending_io()
         except Exception as exc:
@@ -701,8 +716,18 @@ class ScanWorker(QThread):
                 smart_recovery = bool(self.scan_cfg.get("smart_recovery", False))
 
                 for i, box in enumerate(self.frames):
+                    if not self._pause_event.is_set():
+                        self._emit_prog(
+                            i / max(1, total),
+                            f"[일시정지됨 · {i}/{total}컷 완료 — 재개 대기 중]",
+                        )
+                        while not self._pause_event.is_set():
+                            if self.cancel_event.is_set():
+                                raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                            self._pause_event.wait(0.1)
                     if self.cancel_event.is_set():
                         raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                    self.frameStarting.emit(box.index, i + 1, total)
 
                     def sub_cb(frac: float, msg: str, idx: int = i, fnum: int = box.index) -> None:
                         overall = (idx + frac) / max(1, total)
@@ -1410,6 +1435,8 @@ class CoolscanMainWindow(QMainWindow):
         self._session_scan_success_count: int = 0
         self._current_batch_start_num: int = 1
         self._batch_scanned_indices: list[int] = []
+        self._batch_failed_reasons: dict[int, str] = {}
+        self._active_scanning_frame_index: Optional[int] = None
         self._pending_export_count: int = 0
         self._frame_start_nums: dict[int, int] = {}
 
@@ -1829,6 +1856,15 @@ class CoolscanMainWindow(QMainWindow):
         self._btn_relayout.clicked.connect(lambda _=False: self._on_relayout_clicked())
         row2.addWidget(self._btn_relayout)
 
+        self._btn_toggle_contact_sheet = QPushButton("컨택트 시트")
+        self._btn_toggle_contact_sheet.setCheckable(True)
+        self._btn_toggle_contact_sheet.setStyleSheet("padding: 4px 8px;")
+        self._btn_toggle_contact_sheet.setToolTip("가로 스트립 파노라마 뷰와 6열 롤 컨택트 시트 그리드 뷰를 전환합니다.")
+        self._btn_toggle_contact_sheet.clicked.connect(
+            lambda checked: self._set_contact_sheet_view(bool(checked))
+        )
+        row2.addWidget(self._btn_toggle_contact_sheet)
+
         row2.addStretch(1)
         lay.addLayout(row2)
 
@@ -1849,7 +1885,18 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._strip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._strip_scroll.setWidget(self._strip_canvas)
-        lay.addWidget(self._strip_scroll, stretch=3)
+
+        self._contact_sheet = RollContactSheetWidget()
+        self._contact_sheet.frameSelected.connect(self._on_contact_sheet_frame_selected)
+        self._contact_sheet.frameDoubleClicked.connect(self._on_contact_sheet_frame_double_clicked)
+        self._contact_sheet.frameToggled.connect(self._on_contact_sheet_frame_toggled)
+        self._contact_sheet.selectAllRequested.connect(self._on_contact_sheet_select_all)
+        self._contact_sheet.selectFailedOnlyRequested.connect(self._on_contact_sheet_select_failed_only)
+
+        self._strip_view_stack = QStackedWidget()
+        self._strip_view_stack.addWidget(self._strip_scroll)
+        self._strip_view_stack.addWidget(self._contact_sheet)
+        lay.addWidget(self._strip_view_stack, stretch=3)
 
         # Compact per-frame Noritsu CMY·D & Rotation bar for selected strip cut
         self._strip_grade_bar = self._build_strip_grade_bar()
@@ -2818,11 +2865,25 @@ class CoolscanMainWindow(QMainWindow):
         self._btn_scan_batch.clicked.connect(self._on_scan_batch_clicked)
         v_run.addWidget(self._btn_scan_batch)
 
+        self._btn_retry_failed = QPushButton("실패 컷만 재스캔")
+        self._btn_retry_failed.setVisible(False)
+        self._btn_retry_failed.clicked.connect(self._on_retry_failed_clicked)
+        v_run.addWidget(self._btn_retry_failed)
+
+        run_ctrl_row = QHBoxLayout()
+        run_ctrl_row.setSpacing(5)
+        self._btn_pause_batch = QPushButton("일시정지")
+        self._btn_pause_batch.setEnabled(False)
+        self._btn_pause_batch.setToolTip("일괄 스캔 중 현재 컷 완료 후 작업을 일시정지하거나 재개합니다.")
+        self._btn_pause_batch.clicked.connect(self._on_pause_batch_clicked)
+        run_ctrl_row.addWidget(self._btn_pause_batch)
+
         self._btn_cancel = QPushButton("작업 중단")
         self._btn_cancel.setObjectName("dangerBtn")
         self._btn_cancel.setEnabled(False)
         self._btn_cancel.clicked.connect(self._on_cancel_clicked)
-        v_run.addWidget(self._btn_cancel)
+        run_ctrl_row.addWidget(self._btn_cancel)
+        v_run.addLayout(run_ctrl_row)
 
         self._chk_auto_eject = QCheckBox("일괄 스캔 완료 후 필름 자동 배출")
         self._chk_auto_eject.setChecked(False)
@@ -2912,6 +2973,18 @@ class CoolscanMainWindow(QMainWindow):
         ):
             w.setEnabled(not busy)
         self._btn_cancel.setEnabled(busy)
+        if hasattr(self, "_btn_retry_failed"):
+            self._btn_retry_failed.setEnabled(not busy)
+        if hasattr(self, "_btn_pause_batch"):
+            can_pause = bool(
+                busy
+                and self._worker is not None
+                and self._worker.action == "scan_frames"
+                and len(self._worker.frames) > 1
+            )
+            self._btn_pause_batch.setEnabled(can_pause)
+            if not busy:
+                self._btn_pause_batch.setText("일시정지")
         if busy:
             self._combo_multisampling.setEnabled(False)
             self._combo_dual_ev.setEnabled(False)
@@ -3153,6 +3226,7 @@ class CoolscanMainWindow(QMainWindow):
         self._worker.stripReady.connect(self._on_strip_ready)
         self._worker.yOffsetCalibrated.connect(self._on_y_offset_calibrated)
         self._worker.frameScanned.connect(self._on_frame_scanned)
+        self._worker.frameStarting.connect(self._on_frame_starting)
         self._worker.frameFailed.connect(self._on_frame_failed)
         self._worker.framePreviewed.connect(self._on_frame_previewed)
         self._worker.finishedTask.connect(self._on_worker_finished)
@@ -3376,6 +3450,14 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_cut_raw_cache.clear()
         self._frame_scanned_geom.clear()
         self._pending_scan_geom.clear()
+        self._batch_failed_reasons.clear()
+        self._active_scanning_frame_index = None
+        if hasattr(self, "_btn_retry_failed"):
+            self._btn_retry_failed.setVisible(False)
+        if hasattr(self, "_contact_sheet"):
+            self._contact_sheet.set_overview_image(None, self._strip_len_mm, self._strip_height_mm)
+            if not self._is_sa30_adapter():
+                self._set_contact_sheet_view(False)
         self._strip_len_mm = (
             round(self._max_single_pass_mm(), 2)
             if self._is_ma21_adapter()
@@ -3968,8 +4050,13 @@ class CoolscanMainWindow(QMainWindow):
         self._spin_flen.setValue(flen)
         self._spin_flen.blockSignals(False)
         full_h = round(self._strip_height_mm, 2)
+        max_xpan = (
+            min(22, max(3, int(max(0.0, self._strip_len_mm - start) // pitch) + 1))
+            if (self._is_sa30_adapter() and self._strip_len_mm > 260.0)
+            else 3
+        )
         boxes: list[FrameBox] = []
-        for i in range(3):
+        for i in range(max_xpan):
             y0 = round(start + i * pitch, 2)
             if y0 + flen > self._strip_len_mm:
                 break
@@ -4206,6 +4293,8 @@ class CoolscanMainWindow(QMainWindow):
             self._spin_flen.setValue(round(det.frames[0].length_mm, 2))
             self._spin_flen.blockSignals(False)
         self._strip_canvas.set_frames(boxes, select_idx=0 if boxes else -1)
+        if det.detected_count > 6:
+            self._set_contact_sheet_view(True)
         self._log(
             f"[SA-30 롤 인덱싱] {det.detected_count}컷 자동 검출 "
             f"(시작 {det.start_mm:.2f} mm · 피치 {det.pitch_mm:.2f} mm · 필름 끝 {det.film_end_mm:.1f} mm)"
@@ -4835,6 +4924,83 @@ class CoolscanMainWindow(QMainWindow):
             self._apply_strip_frame_overlays()
         else:
             self._sync_strip_annotations()
+        self._sync_contact_sheet()
+
+    def _set_contact_sheet_view(self, enabled: bool) -> None:
+        if not hasattr(self, "_strip_view_stack"):
+            return
+        use_sheet = bool(enabled)
+        self._strip_view_stack.setCurrentIndex(1 if use_sheet else 0)
+        btn = getattr(self, "_btn_toggle_contact_sheet", None)
+        if btn is not None:
+            btn.blockSignals(True)
+            btn.setChecked(use_sheet)
+            btn.setText("스트립 뷰" if use_sheet else "컨택트 시트")
+            btn.blockSignals(False)
+        if use_sheet:
+            self._sync_contact_sheet()
+
+    def _sync_contact_sheet(self) -> None:
+        sheet = getattr(self, "_contact_sheet", None)
+        if sheet is None:
+            return
+        scanned_set = set(self._scanned_frames.keys()) - set(self._preview_only_frames)
+        sheet.set_frames(
+            self._strip_canvas.frames,
+            selected_idx=self._strip_canvas.selected_idx,
+            scanned_indices=scanned_set,
+            failed_reasons=self._batch_failed_reasons,
+            active_frame_index=self._active_scanning_frame_index,
+            single_pass_max_mm=self._max_single_pass_mm(),
+        )
+
+    def _sync_retry_failed_button(self) -> None:
+        btn = getattr(self, "_btn_retry_failed", None)
+        if btn is None:
+            return
+        n_fail = len(self._batch_failed_reasons)
+        if n_fail > 0:
+            btn.setText(f"실패 컷만 재스캔 ({n_fail}컷)")
+            btn.setVisible(True)
+        else:
+            btn.setVisible(False)
+
+    def _on_contact_sheet_frame_selected(self, idx: int) -> None:
+        if self._is_busy or not (0 <= idx < len(self._strip_canvas.frames)):
+            return
+        self._strip_canvas.selected_idx = idx
+        self._strip_canvas.update()
+        self._contact_sheet.set_selected_index(idx)
+        self._on_canvas_frame_selected(idx)
+
+    def _on_contact_sheet_frame_double_clicked(self, idx: int) -> None:
+        if self._is_busy or not (0 <= idx < len(self._strip_canvas.frames)):
+            return
+        self._on_contact_sheet_frame_selected(idx)
+        self._on_canvas_frame_double_clicked(idx)
+
+    def _on_contact_sheet_frame_toggled(self, idx: int, enabled: bool) -> None:
+        if self._is_busy or not (0 <= idx < len(self._strip_canvas.frames)):
+            return
+        self._strip_canvas.frames[idx].enabled = bool(enabled)
+        self._strip_canvas.update()
+        self._refresh_frame_list(update_overlays=False)
+
+    def _on_contact_sheet_select_all(self, checked: bool) -> None:
+        if self._is_busy:
+            return
+        for f in self._strip_canvas.frames:
+            f.enabled = bool(checked)
+        self._strip_canvas.update()
+        self._refresh_frame_list(update_overlays=False)
+
+    def _on_contact_sheet_select_failed_only(self) -> None:
+        if self._is_busy or not self._batch_failed_reasons:
+            return
+        for f in self._strip_canvas.frames:
+            f.enabled = f.index in self._batch_failed_reasons
+        self._strip_canvas.update()
+        self._refresh_frame_list(update_overlays=False)
 
     # --- Strip Overview Render ---
 
@@ -5564,6 +5730,12 @@ class CoolscanMainWindow(QMainWindow):
             length_mm=self._raw_strip_result.h_mm,
             height_mm=self._strip_height_mm,
         )
+        if hasattr(self, "_contact_sheet"):
+            self._contact_sheet.set_overview_image(
+                disp,
+                strip_length_mm=self._raw_strip_result.h_mm,
+                strip_height_mm=self._strip_height_mm,
+            )
         self._sync_strip_annotations()
 
     # --- High-Res Frame Scanning ---
@@ -5688,8 +5860,43 @@ class CoolscanMainWindow(QMainWindow):
         cfg["smart_recovery"] = bool(self._is_sa30_adapter() or len(targets) > 6)
         self._start_worker("scan_frames", frames=targets, cfg=cfg)
 
+    def _on_frame_starting(self, frame_index: int, _pos: int, _total: int) -> None:
+        self._active_scanning_frame_index = frame_index
+        if hasattr(self, "_contact_sheet"):
+            self._contact_sheet.set_active_frame(frame_index)
+
     def _on_frame_failed(self, frame_index: int, reason: str) -> None:
+        self._batch_failed_reasons[frame_index] = reason
+        if hasattr(self, "_contact_sheet"):
+            self._contact_sheet.mark_frame_status(frame_index, "failed", reason)
+        self._sync_retry_failed_button()
         self._log(f"[롤 스캔 실패/건너뜀] F{frame_index}: {reason}")
+
+    def _on_pause_batch_clicked(self) -> None:
+        if self._worker is None or not self._worker.isRunning():
+            return
+        if self._worker.is_paused():
+            self._worker.resume()
+            self._btn_pause_batch.setText("일시정지")
+            self._log("[일괄 스캔] 재개 요청됨")
+        else:
+            self._worker.pause()
+            self._btn_pause_batch.setText("재개")
+            self._log("[일괄 스캔] 현재 컷 완료 후 일시정지됩니다...")
+
+    def _on_retry_failed_clicked(self) -> None:
+        if not self._batch_failed_reasons:
+            return
+        targets = [f for f in self._strip_canvas.frames if f.index in self._batch_failed_reasons]
+        if not targets:
+            return
+        if not self._validate_frame_lengths(targets):
+            return
+        self._last_task_is_batch = True
+        self._log(f"실패 컷 재스캔 시작: {', '.join(f'F{f.index}' for f in targets)}")
+        cfg = self._gather_scan_cfg()
+        cfg["smart_recovery"] = True
+        self._start_worker("scan_frames", frames=targets, cfg=cfg)
 
     def _on_cancel_clicked(self) -> None:
         if self._worker and self._worker.isRunning():
@@ -5744,6 +5951,10 @@ class CoolscanMainWindow(QMainWindow):
         self._frame_start_nums[frame_index] = self._current_batch_start_num
         self._session_scan_success_count += 1
         self._batch_scanned_indices.append(frame_index)
+        self._batch_failed_reasons.pop(frame_index, None)
+        if hasattr(self, "_contact_sheet"):
+            self._contact_sheet.mark_frame_status(frame_index, "done")
+        self._sync_retry_failed_button()
 
         if not (self._last_task_is_batch and self._tabs.currentIndex() == 0):
             self._refresh_dev_frame_combo(select_frame_index=frame_index)
@@ -5829,7 +6040,11 @@ class CoolscanMainWindow(QMainWindow):
     def _on_worker_finished(self, action: str, ok: bool, msg: str, error: object) -> None:
         was_batch = self._last_task_is_batch
         self._last_task_is_batch = False
+        self._active_scanning_frame_index = None
+        if hasattr(self, "_contact_sheet"):
+            self._contact_sheet.set_active_frame(None)
         self._set_busy(False)
+        self._sync_retry_failed_button()
         self._lbl_progress.setText(msg)
         self._lbl_progress.setToolTip(msg)
         self._log(msg)
