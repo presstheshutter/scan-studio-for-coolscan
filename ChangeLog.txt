@@ -1,6 +1,6 @@
 # Scan Studio for coolscan ChangeLog
 
-## [Unreleased]
+## [v1.4.0] - 2026-12-25
 ### Added / Fixed / Changed
 - **SA-30 (`36Strip`) 36~40컷 풀 롤 스캔 파이프라인 및 PR #18 (`hongsoona`) 통합 (`coolscan/scanner.py`, `coolscan/roll_scan.py`, `coolscan/gui/roll_contact_sheet.py`, `coolscan/gui/strip_canvas.py`, `coolscan/simulator.py`, `coolscan/gui/main_window.py`, `tests/test_sa30_adapter.py`, `tests/test_sa30_roll_phase2.py`, `tests/test_sa30_roll_sections.py`, `tests/test_sa30_ux_phase3.py`)**:
   - `ADAPTER_MAP` 긴 키 우선 매칭(`_match_adapter_code`: `"36Strip"` > `"6Strip"`) 및 `VPD 0x01` 우선 판별로 `SA-30`이 `SA-21`로 오인식되던 버그를 수정하고, `AdapterInfo.is_sa30` / `is_strip_feeder` 및 동적 `strip_length_mm`(`1524.0 mm`, `SA-21` `232.0 mm` 불변)을 추가했습니다.
