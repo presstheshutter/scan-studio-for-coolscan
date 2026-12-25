@@ -1,5 +1,19 @@
 # Scan Studio for coolscan ChangeLog
 
+## [v1.4.1] - 2026-12-26
+### Added / Fixed / Changed
+- **SA-30 자동 롤 인덱싱 정밀화 및 `37.84 mm` 풀프레임 경계 보존 (`coolscan/roll_scan.py`, `coolscan/gui/main_window.py`, `tests/test_sa30_roll_phase2.py`)**:
+  - 네거티브 필름의 고밀도 하이라이트(하늘 등)를 빈 여백(`empty_col`)으로 오판해 피치가 늘어나던 버그를 수정하고(열린 램프 `>0.97` 및 끝단 이후 0 패딩만 여백 처리), 1단계 피치 탐색 스텝을 `0.08 mm`로 정밀화해 36~40컷 누적 에일리어싱을 제거했습니다.
+  - 보호형 로컬 경계선 스냅핑(평탄 피크 플래토 중심 평균)으로 카메라 기계 편차를 흡수하고, 풀프레임 기본 크롭 폭을 **`37.84 mm`**(좌우 경계 살짝 포함)로 넓혀 가로 손실을 방지했으며, 과거 `QSettings` 피치 왜곡이 재사용되지 않도록 35mm 탐색 기준 피치를 고정했습니다.
+- **실시간 폐루프 롤 Y 추적 보정 및 중간 컷 재시작 사전 잠금 (`coolscan/roll_scan.py`, `coolscan/scanner.py`, `coolscan/gui/main_window.py`, `tests/test_sa30_roll_phase2.py`)**:
+  - `compute_closed_loop_y_offset_step()` / `track_roll_y_offset_from_scan()`을 추가해 매 컷 완료 직후 메모리의 97 DPI 오버뷰와 고속 정합(`~15 ms`, **필름 추가 이송 0회**, 신뢰도 `>= 0.72` · `|delta| <= 5.0 mm` · `alpha=0.85` · `±2.5 mm` 클램핑)하여 연속 스캔 중 비선형 롤러 슬립을 실시간 보정합니다(세션 로컬 오프셋 사용으로 `QSettings` 보존).
+  - 롤 중간(`>= 180 mm`, `>= 800 DPI`)에서 재시작할 때 첫 컷 직전 200 DPI 근거리 프로브 1회(`probe_local_y_offset_at()`)로 현재 슬립 위치를 즉시 잠급니다.
+- **기종별 `롤 배율 보정` 체크박스 (1회 실측·기억) 및 반응형 컨택트 시트 (`coolscan/scanner.py`, `coolscan/gui/roll_contact_sheet.py`, `coolscan/gui/main_window.py`, `tests/test_sa30_roll_sections.py`, `tests/test_sa30_ux_phase3.py`)**:
+  - SA-30 롤 바에 **`롤 배율 보정`** 체크박스와 **`배율 재측정`** 버튼을 추가해 **`LS-4000`은 기본 OFF**(불필요한 1.1m 추가 왕복 제거), **`LS-5000`/`LS-50`은 기본 ON** 및 1회 실측 후 `QSettings`에 기종별 기억해 이후 롤에서 재측정 없이 자동 적용하도록 개선했습니다(`LS-4000`도 ON 시 동일하게 1회 캐시).
+  - 컨택트 시트(`RollContactSheetWidget`)가 창 너비에 맞춰 가로 열 수를 실시간 자동 조절(`_reflow_tiles()`)하도록 개선했으며, 신규 회귀 테스트 5종을 추가해 전체 자동 테스트 스위트를 총 **132종**(12개 테스트 모듈)으로 확장했습니다.
+- **macOS arm64 릴리즈 빌드 안정화 (`requirements.txt`, `.github/workflows/release.yml`, PR #21)**:
+  - `darwin` 환경에서 `PyQt5==5.15.11`, `PyQt5-sip==12.20.1` 버전을 고정하고 `build-macos` 잡에 `libqcocoa.dylib` 번들 검증 가드를 추가했습니다.
+
 ## [v1.4.0] - 2026-12-25
 ### Added / Fixed / Changed
 - **SA-30 (`36Strip`) 36~40컷 풀 롤 스캔 파이프라인 및 PR #18 (`hongsoona`) 통합 (`coolscan/scanner.py`, `coolscan/roll_scan.py`, `coolscan/gui/roll_contact_sheet.py`, `coolscan/gui/strip_canvas.py`, `coolscan/simulator.py`, `coolscan/gui/main_window.py`, `tests/test_sa30_adapter.py`, `tests/test_sa30_roll_phase2.py`, `tests/test_sa30_roll_sections.py`, `tests/test_sa30_ux_phase3.py`)**:
