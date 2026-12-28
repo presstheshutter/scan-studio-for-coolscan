@@ -3,6 +3,18 @@
 
 __version__ = "1.4.1"
 
+from .analog_gain import (
+    AnalogGainSuggestion,
+    apply_analog_gain_to_exposures,
+    compute_cut_analog_gain_ev,
+    max_linear_exposure_for_model,
+    snap_analog_gain_ev,
+    suggest_analog_gain_ev,
+)
+from .grade_lock import (
+    ColorGradeSnapshot,
+    OrientationSnapshot,
+)
 from .hdr_exposure import (
     DualExposureConfig,
     DualExposureDiagnostics,
@@ -147,6 +159,14 @@ __all__ = [
     "DiagnosticSnapshot",
     "ScanResult",
     "prepend_leading_edge_to_overview",
+    "AnalogGainSuggestion",
+    "apply_analog_gain_to_exposures",
+    "compute_cut_analog_gain_ev",
+    "max_linear_exposure_for_model",
+    "snap_analog_gain_ev",
+    "suggest_analog_gain_ev",
+    "ColorGradeSnapshot",
+    "OrientationSnapshot",
     "DualExposureConfig",
     "DualExposureDiagnostics",
     "merge_dual_exposure",

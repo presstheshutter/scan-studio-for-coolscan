@@ -711,6 +711,29 @@ def adapt_locked_calibration_for_exposures(
                 float(max(1e-4, min(4.0, float(cal_sb[1]) * ratios[1]))),
                 float(max(1e-4, min(4.0, float(cal_sb[2]) * ratios[2]))),
             )
+        if "pos_lo" in cal_out or "pos_hi" in cal_out:
+            s_ratios = sorted(ratios)
+            med_ratio = float(s_ratios[1])
+            lo = (
+                float(max(0.0, min(0.95, float(cal_out["pos_lo"]) * med_ratio)))
+                if cal_out.get("pos_lo") is not None
+                else None
+            )
+            hi = (
+                float(max(0.05, min(1.0, float(cal_out["pos_hi"]) * med_ratio)))
+                if cal_out.get("pos_hi") is not None
+                else None
+            )
+            if lo is not None and hi is not None and hi < lo + 0.05:
+                if lo + 0.05 <= 1.0:
+                    hi = min(1.0, lo + 0.05)
+                else:
+                    hi = 1.0
+                    lo = max(0.0, hi - 0.05)
+            if lo is not None:
+                cal_out["pos_lo"] = lo
+            if hi is not None:
+                cal_out["pos_hi"] = hi
     if sb_out is not None:
         sb_out = (
             float(max(1e-4, min(4.0, sb_out[0] * ratios[0]))),

@@ -51,6 +51,8 @@ from PyQt5.QtWidgets import (
 )
 
 from .. import __version__
+from ..analog_gain import AnalogGainSuggestion, snap_analog_gain_ev, suggest_analog_gain_ev
+from ..grade_lock import ColorGradeSnapshot, OrientationSnapshot
 from ..panorama import estimate_ls9000_panorama_tile_count, estimate_panorama_tile_count
 from ..roll_scan import detect_roll_frames, run_batch_frame_with_retry
 from .roll_contact_sheet import RollContactSheetWidget
@@ -689,6 +691,14 @@ class ScanWorker(QThread):
                             {"locked_exposures": dict(locked_exposures)},
                         )
                     )
+                analog_gain_ev = snap_analog_gain_ev(float(self.scan_cfg.get("analog_gain_ev", 0.0) or 0.0))
+                if analog_gain_ev > 0.01:
+                    scan_kwargs.update(
+                        _filter_supported_kwargs(
+                            self.scanner.scan_window,
+                            {"analog_gain_ev": analog_gain_ev},
+                        )
+                    )
                 res = self.scanner.scan_window(**scan_kwargs)
                 self.framePreviewed.emit(box.index, res, float(box.length_mm))
                 self._emit_prog(1.0, "빠른 프리뷰 완료")
@@ -715,9 +725,12 @@ class ScanWorker(QThread):
                 multisampling = 1 if dual_exposure else int(self.scan_cfg.get("multisampling", 1))
                 fast_scan = bool(self.scan_cfg.get("fast_scan", True))
                 locked_exposures = self.scan_cfg.get("locked_exposures")
+                analog_gain_ev = snap_analog_gain_ev(float(self.scan_cfg.get("analog_gain_ev", 0.0) or 0.0))
                 opt_scan_kw: dict[str, Any] = {"fast_scan": fast_scan}
                 if isinstance(locked_exposures, dict) and lock_exposure:
                     opt_scan_kw["locked_exposures"] = dict(locked_exposures)
+                if analog_gain_ev > 0.01:
+                    opt_scan_kw["analog_gain_ev"] = analog_gain_ev
                 opt_scan_kw = _filter_supported_kwargs(self.scanner.scan_window, opt_scan_kw)
                 smart_recovery = bool(self.scan_cfg.get("smart_recovery", False))
 
@@ -1507,6 +1520,9 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_locked_exposures: Optional[dict[int, int]] = None
         self._strip_locked_spectral_base_rgb: Optional[tuple[float, float, float]] = None
         self._cut_spectral_base_override: Optional[tuple[float, float, float]] = None
+        self._locked_grade: Optional[ColorGradeSnapshot] = None
+        self._locked_orientation: Optional[OrientationSnapshot] = None
+        self._last_analog_gain_suggestion: Optional[AnalogGainSuggestion] = None
         self._icc_profile_path: Optional[str] = None
         self._strip_cut_raw_cache: dict[int, tuple[int, int, int, np.ndarray]] = {}
         self._frame_scanned_geom: dict[int, tuple[float, float, float, float]] = {}
@@ -1561,6 +1577,11 @@ class CoolscanMainWindow(QMainWindow):
         self._preview_debounce_timer.setSingleShot(True)
         self._preview_debounce_timer.setInterval(45)
         self._preview_debounce_timer.timeout.connect(self._update_develop_preview)
+
+        self._overview_overlay_timer = QTimer(self)
+        self._overview_overlay_timer.setSingleShot(True)
+        self._overview_overlay_timer.setInterval(35)
+        self._overview_overlay_timer.timeout.connect(self._apply_strip_frame_overlays)
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(2000)
@@ -2178,15 +2199,69 @@ class CoolscanMainWindow(QMainWindow):
         self._chk_flip.toggled.connect(self._on_dev_param_changed)
         fl.addRow(self._chk_flip)
 
+        orient_lock_row = QHBoxLayout()
+        orient_lock_row.setContentsMargins(0, 0, 0, 0)
+        orient_lock_row.setSpacing(4)
+        self._btn_apply_orient_all = QPushButton("회전 전체 적용")
+        self._btn_apply_orient_all.setToolTip(
+            "현재 컷의 회전(0/90/180/270°)과 좌우 반전만 스트립 전체 컷에 일괄 적용합니다 (색보정/제외 유지)."
+        )
+        self._btn_apply_orient_all.clicked.connect(lambda _c=False: self._on_apply_orientation_all())
+        orient_lock_row.addWidget(self._btn_apply_orient_all)
+
+        self._chk_lock_orient = QCheckBox("다음 스트립에도 회전 고정")
+        self._chk_lock_orient.setToolTip(
+            "켜면 필름 배출 후 다음 스트립 오버뷰·프리셋·자동 정렬·추가 컷에도 현재 회전/좌우 반전을 자동 상속합니다."
+        )
+        self._chk_lock_orient.toggled.connect(self._on_lock_orientation_toggled)
+        orient_lock_row.addWidget(self._chk_lock_orient, stretch=1)
+        fl.addRow(orient_lock_row)
+
+        self._lbl_locked_orient = QLabel("")
+        self._lbl_locked_orient.setStyleSheet("color: #93c5fd; font-size: 11px;")
+        self._lbl_locked_orient.setVisible(False)
+        fl.addRow(self._lbl_locked_orient)
+
         form.addLayout(fl)
         form.addWidget(self._build_noritsu_keypad_box())
         self._spectral_group = self._build_spectral_box()
         form.addWidget(self._spectral_group)
         form.addWidget(self._build_icc_box())
 
-        btn_apply_all = QPushButton("이 보정값을 모든 프레임에 적용")
-        btn_apply_all.clicked.connect(self._on_apply_params_all)
-        form.addWidget(btn_apply_all)
+        grade_lock_box = QGroupBox("보정값 일괄 적용 · 고정")
+        gl_lay = QVBoxLayout(grade_lock_box)
+        gl_lay.setContentsMargins(6, 6, 6, 6)
+        gl_lay.setSpacing(4)
+        self._btn_apply_grade_all = QPushButton("이 보정값을 모든 프레임에 적용")
+        self._btn_apply_grade_all.setToolTip(
+            "현재 컷의 CMY·D 및 현상 슬라이더 8종(+ 슬라이드 자동 레벨)을 스트립 전체 컷에 적용합니다 "
+            "(컷별 회전/좌우 반전·제외 상태·Spectral 설정은 유지)."
+        )
+        self._btn_apply_grade_all.clicked.connect(lambda _c=False: self._on_apply_grade_all())
+        gl_lay.addWidget(self._btn_apply_grade_all)
+
+        grade_pin_row = QHBoxLayout()
+        grade_pin_row.setContentsMargins(0, 0, 0, 0)
+        grade_pin_row.setSpacing(4)
+        self._chk_lock_grade = QCheckBox("다음 스트립에도 보정값 고정")
+        self._chk_lock_grade.setToolTip(
+            "켜면 필름 배출 후 다음 스트립 오버뷰·프리셋·자동 정렬·추가 컷에도 현재 CMY·D와 슬라이더 보정값을 자동 상속합니다."
+        )
+        self._chk_lock_grade.toggled.connect(self._on_lock_grade_toggled)
+        grade_pin_row.addWidget(self._chk_lock_grade, stretch=1)
+        self._btn_update_locked_grade = QPushButton("갱신")
+        self._btn_update_locked_grade.setToolTip("현재 컷의 보정값으로 고정 스냅샷을 갱신합니다.")
+        self._btn_update_locked_grade.setVisible(False)
+        self._btn_update_locked_grade.clicked.connect(lambda _c=False: self._on_update_locked_grade())
+        grade_pin_row.addWidget(self._btn_update_locked_grade)
+        gl_lay.addLayout(grade_pin_row)
+
+        self._lbl_locked_grade = QLabel("")
+        self._lbl_locked_grade.setStyleSheet("color: #93c5fd; font-size: 11px;")
+        self._lbl_locked_grade.setWordWrap(True)
+        self._lbl_locked_grade.setVisible(False)
+        gl_lay.addWidget(self._lbl_locked_grade)
+        form.addWidget(grade_lock_box)
 
         btn_save_cur = QPushButton("현재 프레임 즉시 파일 저장")
         btn_save_cur.setObjectName("primaryBtn")
@@ -2654,6 +2729,8 @@ class CoolscanMainWindow(QMainWindow):
             self._btn_icc_clear.setEnabled(bool(p))
         self._sync_slide_auto_levels_ui()
         if refresh and hasattr(self, "_combo_dev_frame") and not getattr(self, "_updating_controls", False):
+            if self._raw_strip_result is not None and _is_positive_film(self._default_params.film_type):
+                self._render_strip_overview()
             self._update_develop_preview()
 
     def _sync_slide_auto_levels_ui(self) -> None:
@@ -2694,6 +2771,8 @@ class CoolscanMainWindow(QMainWindow):
     def _on_icc_option_changed(self, *_args) -> None:
         if getattr(self, "_updating_controls", False):
             return
+        if self._raw_strip_result is not None and _is_positive_film(self._default_params.film_type):
+            self._render_strip_overview()
         if hasattr(self, "_combo_dev_frame"):
             self._update_develop_preview()
 
@@ -2895,6 +2974,36 @@ class CoolscanMainWindow(QMainWindow):
         self._chk_frame_ae.setChecked(True)
         self._chk_frame_ae.toggled.connect(self._on_frame_ae_toggled)
         f_scan.addRow(self._chk_frame_ae)
+
+        self._combo_analog_gain = QComboBox()
+        for step in range(9):
+            ev_v = step * 0.25
+            lbl = "+0.00 EV (기본)" if step == 0 else f"+{ev_v:.2f} EV"
+            self._combo_analog_gain.addItem(lbl, ev_v)
+        self._combo_analog_gain.setToolTip(
+            "하드웨어 아날로그 게인 (+0.00 ~ +2.00 EV, 0.25 EV 스텝):\n"
+            "어두운 슬라이드나 고밀도 네거티브에서 소프트웨어 증폭 대신 LED 노출 시간 자체를 올려 "
+            "암부 노이즈를 줄입니다 (기종 상한 내에서 RGB 비율 자동 보존, 오버뷰·IT8 스캔에는 미적용)."
+        )
+        self._combo_analog_gain.currentIndexChanged.connect(lambda _i=0: self._refresh_analog_gain_suggestion())
+        f_scan.addRow("아날로그 게인:", self._combo_analog_gain)
+
+        ag_hint_row = QHBoxLayout()
+        ag_hint_row.setContentsMargins(0, 0, 0, 0)
+        ag_hint_row.setSpacing(4)
+        self._lbl_analog_gain_hint = QLabel("")
+        self._lbl_analog_gain_hint.setStyleSheet("color: #93c5fd; font-size: 11px;")
+        self._lbl_analog_gain_hint.setWordWrap(True)
+        ag_hint_row.addWidget(self._lbl_analog_gain_hint, stretch=1)
+        self._btn_apply_analog_gain = QPushButton("권장 적용")
+        self._btn_apply_analog_gain.setToolTip("현재 선택 컷의 오버뷰 기반 권장 아날로그 게인(+EV)을 적용합니다.")
+        self._btn_apply_analog_gain.setVisible(False)
+        self._btn_apply_analog_gain.clicked.connect(lambda _c=False: self._on_apply_suggested_analog_gain())
+        ag_hint_row.addWidget(self._btn_apply_analog_gain)
+        self._analog_gain_hint_widget = QWidget()
+        self._analog_gain_hint_widget.setLayout(ag_hint_row)
+        self._analog_gain_hint_widget.setVisible(False)
+        f_scan.addRow(self._analog_gain_hint_widget)
 
         dual_row = QHBoxLayout()
         dual_row.setContentsMargins(0, 0, 0, 0)
@@ -3128,6 +3237,10 @@ class CoolscanMainWindow(QMainWindow):
             self._combo_multisampling.setEnabled(False)
             self._combo_dual_ev.setEnabled(False)
             self._chk_frame_ae.setEnabled(False)
+            if hasattr(self, "_combo_analog_gain"):
+                self._combo_analog_gain.setEnabled(False)
+            if hasattr(self, "_btn_apply_analog_gain"):
+                self._btn_apply_analog_gain.setEnabled(False)
             if hasattr(self, "_combo_scan_speed"):
                 self._combo_scan_speed.setEnabled(False)
             if hasattr(self, "_combo_ls9000_ccd_mode"):
@@ -3143,6 +3256,10 @@ class CoolscanMainWindow(QMainWindow):
             self._update_frame_ae_ui()
             self._update_af_ui()
             self._sync_persist_strip_lock_ui()
+            if hasattr(self, "_combo_analog_gain"):
+                self._combo_analog_gain.setEnabled(True)
+            if hasattr(self, "_btn_apply_analog_gain"):
+                self._btn_apply_analog_gain.setEnabled(True)
             self._combo_dual_ev.setEnabled(self._chk_dual_exposure.isChecked())
             self._sync_ma21_ui(auto_apply_preset=False)
 
@@ -4992,19 +5109,185 @@ class CoolscanMainWindow(QMainWindow):
 
     def _ensure_strip_frame_params(self, fidx: int) -> RenderParams:
         if fidx not in self._frame_params:
-            self._frame_params[fidx] = replace(self._default_params)
+            base = replace(self._default_params)
+            if self._locked_grade is not None:
+                base = self._locked_grade.apply_to(base)
+            if self._locked_orientation is not None:
+                base = self._locked_orientation.apply_to(base)
+            self._frame_params[fidx] = base
         return self._frame_params[fidx]
+
+    def _apply_cross_strip_locks_to_frames(self, frame_indices: Optional[list[int]] = None) -> None:
+        """Apply active cross-strip grade and orientation locks to the target frame indices."""
+        if self._locked_grade is None and self._locked_orientation is None:
+            return
+        targets = (
+            list(frame_indices)
+            if frame_indices is not None
+            else [f.index for f in self._strip_canvas.frames]
+        )
+        for fidx in targets:
+            p = self._frame_params.get(fidx, replace(self._default_params))
+            if self._locked_grade is not None:
+                p = self._locked_grade.apply_to(p)
+            if self._locked_orientation is not None:
+                p = self._locked_orientation.apply_to(p)
+            self._frame_params[fidx] = p
+        if self._locked_grade is not None:
+            self._default_params = self._locked_grade.apply_to(self._default_params)
+        if self._locked_orientation is not None:
+            self._default_params = self._locked_orientation.apply_to(self._default_params)
+
+    def _current_analog_gain_ev(self) -> float:
+        if not hasattr(self, "_combo_analog_gain"):
+            return 0.0
+        return snap_analog_gain_ev(float(self._combo_analog_gain.currentData() or 0.0))
+
+    def _set_analog_gain_ev(self, ev: float) -> float:
+        snapped = snap_analog_gain_ev(ev)
+        if hasattr(self, "_combo_analog_gain"):
+            best_idx = 0
+            for i in range(self._combo_analog_gain.count()):
+                if abs(float(self._combo_analog_gain.itemData(i) or 0.0) - snapped) < 1e-3:
+                    best_idx = i
+                    break
+            with QSignalBlocker(self._combo_analog_gain):
+                self._combo_analog_gain.setCurrentIndex(best_idx)
+        return snapped
+
+    def _refresh_analog_gain_suggestion(self) -> None:
+        if not hasattr(self, "_analog_gain_hint_widget"):
+            return
+        if self._raw_strip_result is None or self._strip_landscape_raw is None or not self._strip_canvas.frames:
+            self._last_analog_gain_suggestion = None
+            self._analog_gain_hint_widget.setVisible(False)
+            return
+        sel = self._selected_strip_frame()
+        sug = suggest_analog_gain_ev(
+            self._strip_landscape_raw,
+            strip_len_mm=float(self._raw_strip_result.h_mm),
+            strip_h_mm=float(self._strip_height_mm),
+            frames=self._strip_canvas.frames,
+            selected_frame_index=(sel.index if sel is not None else None),
+            film_type=self._active_film_type(),
+        )
+        self._last_analog_gain_suggestion = sug
+        if sug is None:
+            self._analog_gain_hint_widget.setVisible(False)
+            return
+        cur_ev = self._current_analog_gain_ev()
+        extra_strip = (
+            f" (배치 안전 +{sug.strip_safe_ev:.2f} EV)"
+            if abs(sug.strip_safe_ev - sug.frame_suggested_ev) >= 0.24
+            else ""
+        )
+        self._lbl_analog_gain_hint.setText(f"{sug.reason_ko}{extra_strip}")
+        can_apply = abs(cur_ev - sug.frame_suggested_ev) >= 0.24 and sug.frame_suggested_ev >= 0.25
+        self._btn_apply_analog_gain.setVisible(can_apply)
+        if can_apply:
+            self._btn_apply_analog_gain.setText(f"+{sug.frame_suggested_ev:.2f} 적용")
+        self._analog_gain_hint_widget.setVisible(True)
+
+    def _on_apply_suggested_analog_gain(self) -> None:
+        sug = self._last_analog_gain_suggestion
+        if sug is None:
+            return
+        applied = self._set_analog_gain_ev(sug.frame_suggested_ev)
+        self._refresh_analog_gain_suggestion()
+        self._log(f"[아날로그 게인] 오버뷰 권장값 +{applied:.2f} EV 적용 ({sug.reason_ko})")
+
+    def _sync_grade_orientation_lock_ui(self) -> None:
+        if hasattr(self, "_lbl_locked_grade"):
+            if self._locked_grade is not None:
+                self._lbl_locked_grade.setText(f"고정: {self._locked_grade.compact_summary()}")
+                self._lbl_locked_grade.setVisible(True)
+                cur = ColorGradeSnapshot.from_params(self._read_params_from_controls())
+                self._btn_update_locked_grade.setVisible(not self._locked_grade.is_effectively_equal(cur))
+            else:
+                self._lbl_locked_grade.setVisible(False)
+                self._btn_update_locked_grade.setVisible(False)
+        if hasattr(self, "_lbl_locked_orient"):
+            if self._locked_orientation is not None:
+                self._lbl_locked_orient.setText(f"회전 고정: {self._locked_orientation.compact_summary()}")
+                self._lbl_locked_orient.setVisible(True)
+            else:
+                self._lbl_locked_orient.setVisible(False)
+
+    def _on_apply_grade_all(self) -> None:
+        snap = ColorGradeSnapshot.from_params(self._read_params_from_controls())
+        all_indices = set(self._scanned_frames.keys()) | {f.index for f in self._strip_canvas.frames}
+        for fidx in all_indices:
+            cur = self._frame_params.get(fidx, replace(self._default_params))
+            self._frame_params[fidx] = snap.apply_to(cur)
+        self._default_params = snap.apply_to(self._default_params)
+        if self._locked_grade is not None:
+            self._locked_grade = snap
+        self._refresh_frame_list(update_overlays=True)
+        self._update_develop_preview()
+        self._log(f"보정값({snap.compact_summary()})을 스트립 전체 프레임에 적용했습니다 (회전/반전 유지).")
+
+    def _on_lock_grade_toggled(self, checked: bool) -> None:
+        if checked:
+            snap = ColorGradeSnapshot.from_params(self._read_params_from_controls())
+            self._locked_grade = snap
+            self._apply_cross_strip_locks_to_frames()
+            self._refresh_frame_list(update_overlays=True)
+            self._log(f"[보정값 고정] ON ({snap.compact_summary()}) — 다음 스트립에도 자동 상속됩니다.")
+        else:
+            self._locked_grade = None
+            self._log("[보정값 고정] OFF")
+        self._sync_grade_orientation_lock_ui()
+
+    def _on_update_locked_grade(self) -> None:
+        if self._locked_grade is None:
+            return
+        snap = ColorGradeSnapshot.from_params(self._read_params_from_controls())
+        self._locked_grade = snap
+        self._sync_grade_orientation_lock_ui()
+        self._log(f"[보정값 고정] 스냅샷 갱신: {snap.compact_summary()}")
+
+    def _on_apply_orientation_all(self) -> None:
+        snap = OrientationSnapshot.from_params(self._read_params_from_controls())
+        all_indices = set(self._scanned_frames.keys()) | {f.index for f in self._strip_canvas.frames}
+        for fidx in all_indices:
+            cur = self._frame_params.get(fidx, replace(self._default_params))
+            self._frame_params[fidx] = snap.apply_to(cur)
+        self._default_params = snap.apply_to(self._default_params)
+        if self._locked_orientation is not None:
+            self._locked_orientation = snap
+        self._refresh_frame_list(update_overlays=False)
+        self._update_develop_preview()
+        self._log(f"회전/반전({snap.compact_summary()})을 스트립 전체 프레임에 적용했습니다.")
+
+    def _on_lock_orientation_toggled(self, checked: bool) -> None:
+        if checked:
+            snap = OrientationSnapshot.from_params(self._read_params_from_controls())
+            self._locked_orientation = snap
+            self._apply_cross_strip_locks_to_frames()
+            self._refresh_frame_list(update_overlays=False)
+            self._log(f"[회전 고정] ON ({snap.compact_summary()}) — 다음 스트립에도 자동 상속됩니다.")
+        else:
+            self._locked_orientation = None
+            self._log("[회전 고정] OFF")
+        self._sync_grade_orientation_lock_ui()
 
     def _sync_strip_annotations(self) -> None:
         ann: dict[int, tuple[int, str, bool]] = {}
+        flips: dict[int, bool] = {}
         for box in self._strip_canvas.frames:
+            if box.index not in self._frame_params and (
+                self._locked_grade is not None or self._locked_orientation is not None
+            ):
+                self._ensure_strip_frame_params(box.index)
             p = self._frame_params.get(box.index, self._default_params)
             ann[box.index] = (
                 int(p.rotation_deg) % 360,
                 self._format_cmyd_compact(p, include_zeros=False),
                 self._has_slider_adjustments(p),
             )
-        self._strip_canvas.set_frame_annotations(ann)
+            if p.flip_horizontal:
+                flips[box.index] = True
+        self._strip_canvas.set_frame_annotations(ann, flips=flips)
 
     def _refresh_strip_grade_bar(self) -> None:
         if not hasattr(self, "_strip_cmy_readouts"):
@@ -5202,6 +5485,10 @@ class CoolscanMainWindow(QMainWindow):
                 else:
                     n_tiles = estimate_panorama_tile_count(box.length_mm, single_max)
                 pano_suffix = f" · 파노라마 {n_tiles}타일"
+            if box.index not in self._frame_params and (
+                self._locked_grade is not None or self._locked_orientation is not None
+            ):
+                self._ensure_strip_frame_params(box.index)
             p = self._frame_params.get(box.index, self._default_params)
             has_sld = self._has_slider_adjustments(p)
             if p.cmy_c or p.cmy_m or p.cmy_y or p.cmy_d or has_sld:
@@ -5210,10 +5497,11 @@ class CoolscanMainWindow(QMainWindow):
             sld_tag = " · 슬라이더" if has_sld else ""
             rot_deg = int(p.rotation_deg) % 360
             rot_txt = {0: "0°", 90: "90°(CW)", 180: "180°", 270: "270°(CCW)"}.get(rot_deg, f"{rot_deg}°")
+            flip_txt = " · 반전" if p.flip_horizontal else ""
             txt = (
                 f"{box.label()}  |  {box.y_mm:.1f}~{box.end_mm():.1f}mm "
                 f"({box.length_mm:.1f}x{box.height_mm:.1f}{pano_suffix})  |  "
-                f"{cmyd_txt}{sld_tag}  |  회전 {rot_txt}  [{status}]"
+                f"{cmyd_txt}{sld_tag}  |  회전 {rot_txt}{flip_txt}  [{status}]"
             )
             item = QListWidgetItem(txt)
             item.setToolTip(self._slider_summary_tooltip(p))
@@ -5236,6 +5524,8 @@ class CoolscanMainWindow(QMainWindow):
         else:
             self._sync_strip_annotations()
         self._sync_contact_sheet()
+        self._sync_grade_orientation_lock_ui()
+        self._refresh_analog_gain_suggestion()
 
     def _set_contact_sheet_view(self, enabled: bool) -> None:
         if not hasattr(self, "_strip_view_stack"):
@@ -5571,6 +5861,7 @@ class CoolscanMainWindow(QMainWindow):
             )
             if not valid_single:
                 self._apply_ma21_single_slide_preset()
+            self._apply_cross_strip_locks_to_frames()
             self._render_strip_overview()
             return
         clamped: list[FrameBox] = []
@@ -5610,6 +5901,7 @@ class CoolscanMainWindow(QMainWindow):
             and (changed or len(self._strip_canvas.frames) != 7)
         ):
             self._apply_ls9000_preset("mf_p27")
+        self._apply_cross_strip_locks_to_frames()
         self._render_strip_overview()
         if self._roll_sections_supported() and self._strip_len_mm > 400.0:
             # 롤 전체 프리뷰: 한 화면에 약 300mm가 보이도록 자동 확대 (가로 스크롤)
@@ -5788,22 +6080,6 @@ class CoolscanMainWindow(QMainWindow):
                 fr_exp,
             )
             cal_use = adapted_cal if adapted_cal is not None else dict(cal)
-            # Also adapt slide pos_lo/pos_hi bounds if frame exposures differ from base_exp
-            if (
-                isinstance(fr_exp, dict)
-                and isinstance(base_exp, dict)
-                and "pos_lo" in cal_use
-                and "pos_hi" in cal_use
-            ):
-                ratios: list[float] = []
-                for wid in (1, 2, 3):
-                    fe = float(fr_exp.get(wid, 0) or 0)
-                    oe = float(base_exp.get(wid, 0) or 0)
-                    ratios.append(fe / oe if (fe > 0.0 and oe > 0.0) else 1.0)
-                if any(abs(r - 1.0) > 1e-3 for r in ratios):
-                    mean_r = float(sum(ratios) / 3.0)
-                    cal_use["pos_lo"] = float(cal_use["pos_lo"]) * mean_r
-                    cal_use["pos_hi"] = float(cal_use["pos_hi"]) * mean_r
             updates: dict[str, Any] = {"locked_calibration": cal_use}
             if params.film_type == "color_negative":
                 updates.update(self._spectral_ui_fields(base_override=adapted_sb))
@@ -5878,6 +6154,20 @@ class CoolscanMainWindow(QMainWindow):
             extra_sp: dict[str, Any] = {}
             if self._default_params.film_type == "color_negative":
                 extra_sp = self._spectral_ui_fields(base_override=ov_sb)
+            elif _is_positive_film(self._default_params.film_type):
+                extra_sp = {
+                    "icc_profile_path": self._icc_profile_path,
+                    "icc_output_space": (
+                        str(self._combo_icc_space.currentData() or "sRGB")
+                        if hasattr(self, "_combo_icc_space")
+                        else "sRGB"
+                    ),
+                    "slide_auto_levels": (
+                        bool(self._chk_slide_auto_levels.isChecked())
+                        if hasattr(self, "_chk_slide_auto_levels")
+                        else False
+                    ),
+                }
             base_params = RenderParams(
                 film_type=self._default_params.film_type,
                 ir_dust_removal=False,
@@ -5929,6 +6219,7 @@ class CoolscanMainWindow(QMainWindow):
                 (landscape_rgb >> 8).astype(np.uint8) if landscape_rgb.dtype == np.uint16 else landscape_rgb.copy()
             )
         self._apply_strip_frame_overlays()
+        self._refresh_analog_gain_suggestion()
         if self._is_strip_color_locked() and self._scanned_frames:
             self._update_develop_preview()
 
@@ -6015,33 +6306,46 @@ class CoolscanMainWindow(QMainWindow):
             strip_h = max(1.0, float(self._strip_height_mm))
             base_sat = RenderParams().saturation
             lock_active = self._is_strip_color_locked()
+            is_slide_strip = _is_positive_film(self._default_params.film_type)
             landscape_rgb: Optional[np.ndarray] = None
-            if not lock_active:
+            if (not lock_active) or is_slide_strip:
                 landscape_rgb = self._strip_landscape_raw
                 if landscape_rgb is None or landscape_rgb.shape[:2] != (h_px, w_px):
                     landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
                     self._strip_landscape_raw = landscape_rgb
+            ov_icc_path = self._icc_profile_path if is_slide_strip else None
+            ov_icc_space = (
+                str(self._combo_icc_space.currentData() or "sRGB")
+                if hasattr(self, "_combo_icc_space")
+                else "sRGB"
+            )
             for box in self._strip_canvas.frames:
+                if box.index not in self._frame_params and (
+                    self._locked_grade is not None or self._locked_orientation is not None
+                ):
+                    self._ensure_strip_frame_params(box.index)
                 p = self._frame_params.get(box.index, self._default_params)
                 cmy_c, cmy_m, cmy_y, cmy_d = int(p.cmy_c), int(p.cmy_m), int(p.cmy_y), int(p.cmy_d)
                 has_sld = self._has_slider_adjustments(p)
                 has_grade = bool(cmy_c or cmy_m or cmy_y or cmy_d or has_sld)
                 if has_grade:
                     applied_any = True
-                is_slide_strip = _is_positive_film(self._default_params.film_type)
                 if (lock_active or (is_slide_strip and box.index not in self._scanned_frames)) and not has_grade:
                     continue
                 c0 = max(0, min(w_px - 1, int(round(box.y_mm / strip_len * w_px))))
                 c1 = max(c0 + 1, min(w_px, int(round(box.end_mm() / strip_len * w_px))))
                 r0 = max(0, min(h_px - 1, int(round(box.x_mm / strip_h * h_px))))
                 r1 = max(r0 + 1, min(h_px, int(round((box.x_mm + box.height_mm) / strip_h * h_px))))
-                if not lock_active and landscape_rgb is not None and (r1 - r0) >= 4 and (c1 - c0) >= 4:
+                if ((not lock_active) or is_slide_strip) and landscape_rgb is not None and (r1 - r0) >= 4 and (c1 - c0) >= 4:
                     cut_raw = self._get_strip_cut_raw_patch(box, landscape_rgb, r0, r1, c0, c1)
+                    cut_cal = self._strip_locked_cal if (lock_active and is_slide_strip) else None
                     cut_params = replace(
                         p,
                         film_type=self._default_params.film_type,
                         ir_dust_removal=False,
-                        locked_calibration=None,
+                        locked_calibration=cut_cal,
+                        icc_profile_path=ov_icc_path,
+                        icc_output_space=ov_icc_space,
                         rotation_deg=0,
                         flip_horizontal=False,
                         sharpness=0.0,
@@ -6150,6 +6454,7 @@ class CoolscanMainWindow(QMainWindow):
             "lock_exposure": lock_exp,
             "dual_exposure": dual_exp,
             "dual_exposure_ev": float(self._combo_dual_ev.currentData() or 1.5),
+            "analog_gain_ev": self._current_analog_gain_ev(),
             "fast_scan": fast_scan_flag,
         }
         if self._persist_strip_lock and lock_exp and isinstance(self._strip_locked_exposures, dict):
@@ -6192,6 +6497,9 @@ class CoolscanMainWindow(QMainWindow):
         prev_cfg: dict[str, Any] = {
             "lock_exposure": lock_exp,
         }
+        ag_ev = self._current_analog_gain_ev()
+        if ag_ev > 0.01:
+            prev_cfg["analog_gain_ev"] = ag_ev
         if self._scanner_model_key(self._active_scanner()) == "LS-9000":
             prev_cfg["fast_scan"] = bool(self._is_ls9000_fast_scan_enabled())
         af_mode = self._af_mode()
@@ -6717,7 +7025,7 @@ class CoolscanMainWindow(QMainWindow):
         self._on_dev_param_changed()
         self._render_strip_overview()
 
-    def _commit_dev_controls(self) -> None:
+    def _commit_dev_controls(self, *, update_overlays: bool = True) -> None:
         self._refresh_slider_labels()
         params = self._read_params_from_controls()
         fidx = self._combo_dev_frame.currentData()
@@ -6731,19 +7039,22 @@ class CoolscanMainWindow(QMainWindow):
             )
         else:
             self._default_params = params
-        self._refresh_frame_list(update_overlays=True)
+        self._refresh_frame_list(update_overlays=update_overlays)
 
     def _on_dev_slider_moved(self) -> None:
         if self._updating_controls:
             return
-        self._commit_dev_controls()
+        self._commit_dev_controls(update_overlays=False)
         self._preview_debounce_timer.start()
+        if self._strip_base_disp_u8 is not None:
+            self._overview_overlay_timer.start()
 
     def _on_dev_param_changed(self) -> None:
         if self._updating_controls:
             return
         self._preview_debounce_timer.stop()
-        self._commit_dev_controls()
+        self._overview_overlay_timer.stop()
+        self._commit_dev_controls(update_overlays=True)
         self._update_develop_preview()
 
     def _get_preview_proxy(self, fidx: int, res: ScanResult) -> tuple[np.ndarray, Optional[np.ndarray], int]:
@@ -6811,6 +7122,8 @@ class CoolscanMainWindow(QMainWindow):
             if getattr(res, "dual_exposure", False)
             else ""
         )
+        gain_ev = float(getattr(res, "analog_gain_ev", 0.0) or 0.0)
+        gain_tag = f" · 게인 +{gain_ev:.2f} EV" if gain_ev > 0.01 else ""
         pano_tag = f" · 파노라마 {res.tile_count}타일" if getattr(res, "tile_count", 1) > 1 else ""
         lock_tag = " · 스트립 컬러,노출 잠금" if params.locked_calibration is not None else ""
         preview_tag = " · [빠른 프리뷰 · 미저장]" if fidx in self._preview_only_frames else ""
@@ -6818,7 +7131,7 @@ class CoolscanMainWindow(QMainWindow):
         icc_space = getattr(params, "icc_output_space", None) or "sRGB"
         icc_tag = f" · ICC ({Path(str(icc_path)).name} -> {icc_space})" if icc_path else ""
         self._lbl_dev_meta.setText(
-            f"F{fidx} · {orig_w}x{orig_h} px · {res.dpi} DPI · {res.bit_depth}-bit{ms_tag}{dual_tag}{pano_tag} · {ir_state_label}{lock_tag}{icc_tag}{preview_tag}"
+            f"F{fidx} · {orig_w}x{orig_h} px · {res.dpi} DPI · {res.bit_depth}-bit{ms_tag}{dual_tag}{gain_tag}{pano_tag} · {ir_state_label}{lock_tag}{icc_tag}{preview_tag}"
         )
         self._lbl_dev_meta.setToolTip(self._lbl_dev_meta.text())
         if ">22%" in ir_state_label:
@@ -7286,6 +7599,11 @@ class CoolscanMainWindow(QMainWindow):
         self._update_af_ui()
         if s.contains("scan/dual_exposure"):
             self._chk_dual_exposure.setChecked(s.value("scan/dual_exposure", False, type=bool))
+        if s.contains("scan/analog_gain_ev"):
+            try:
+                self._set_analog_gain_ev(float(s.value("scan/analog_gain_ev", 0.0, type=float)))
+            except Exception:
+                self._set_analog_gain_ev(0.0)
         if s.contains("scan/dual_exposure_ev"):
             try:
                 saved_ev = float(s.value("scan/dual_exposure_ev", 1.5, type=float))
@@ -7436,6 +7754,7 @@ class CoolscanMainWindow(QMainWindow):
         s.setValue("scan/use_frame_ae", bool(self._saved_frame_ae))
         s.setValue("scan/dual_exposure", self._chk_dual_exposure.isChecked())
         s.setValue("scan/dual_exposure_ev", float(self._combo_dual_ev.currentData() or 1.5))
+        s.setValue("scan/analog_gain_ev", float(self._current_analog_gain_ev()))
         s.setValue("app/auto_preview", self._chk_auto_preview.isChecked())
         s.setValue("app/auto_eject", self._chk_auto_eject.isChecked())
         s.setValue("app/sound_alert", self._chk_sound_alert.isChecked())
@@ -7540,6 +7859,7 @@ class CoolscanMainWindow(QMainWindow):
             return
         self._poll_timer.stop()
         self._preview_debounce_timer.stop()
+        self._overview_overlay_timer.stop()
         self._save_settings()
         scanner_threads = [
             thread

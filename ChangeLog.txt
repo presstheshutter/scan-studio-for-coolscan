@@ -1,5 +1,17 @@
 # Scan Studio for coolscan ChangeLog
 
+## [Unreleased]
+### Added / Fixed / Changed
+- **IR v4 전방향 스크래치·할로 복원 업그레이드 (`coolscan/processing.py`, `tests/test_ir_v4_analog_gain_grade_lock.py`)**:
+  - 등방성 점 결함 검출(`det_pt` 가로·세로 1D 가우시안 max), 2×2 등방 다운샘플 전방향(`0°~180°`) 2-스케일(세밀 11각도 + 광폭 5각도) 방향성 릿지 검출, 점 결함/스크래치 분리 팽창 + 3×3 스크래치 틈 닫힘, 굴절 할로(`res_D < -0.020` → `core_mask`, `< -0.010` → `defect_mask`) 포함, 결함 반폭 비례 동적 Telea 인페인팅 반경을 적용했습니다(정상 픽셀 100% 비트 동일 유지).
+- **슬라이드 리니어 그레이딩 & 하드웨어 아날로그 게인 (`coolscan/analog_gain.py`, `coolscan/it8_calibration.py`, `coolscan/processing.py`, `coolscan/scanner.py`, `coolscan/simulator.py`, `coolscan/spectral.py`, `coolscan/gui/main_window.py`)**:
+  - 슬라이드(`slide_positive`) EV / 노리츠 CMY·D / WB 보정을 IT8 ICC ON/OFF 모두 감마·소프트 색역 클립 이전 리니어(Gamma 1.0) 공간에서 적용해 색비율 왜곡을 제거했습니다.
+  - 기종별 선형 노출 상한(`LS-9000: 4,000,000`, 타 기종 `600,000`) 내에서 RGB 비율을 유지하며 LED 노출을 `+0.00 ~ +2.00 EV`(0.25 EV 스텝) 상향하는 하드웨어 아날로그 게인, 오버뷰 기반 권장 `+EV` 자동 안내·적용 UI, 시뮬레이터 지원 및 슬라이드 스트립 잠금 `pos_lo`/`pos_hi` 중앙값 노출비 적응을 추가했습니다.
+- **LS-9000 오버뷰 다크 플로어 캘리브레이션, 보정·회전 다음 스트립 고정, 오버뷰 슬라이드 ICC 동기화 & 안정성 하드닝 (`coolscan/grade_lock.py`, `coolscan/scanner.py`, `coolscan/it8_calibration.py`, `coolscan/gui/strip_canvas.py`, `coolscan/gui/main_window.py`, `tests/test_ir_v4_analog_gain_grade_lock.py`)**:
+  - `LS-9000` 83×83 오버뷰 게인 보정(`_calibrate_ls9000_overview_to_ref`)에 전체 스트립 0.5th percentile 암부 바닥 추정 + 10th/90th percentile 어파인 피팅 및 평탄 ROI 폴백을 적용했습니다.
+  - `ColorGradeSnapshot` / `OrientationSnapshot` 기반 스트립 전체 일괄 적용(색보정↔회전 독립 보존)과 **`다음 스트립에도 보정값 고정`** / **`다음 스트립에도 회전 고정`** 토글, 오버뷰 컷 태그 좌우 반전 배지(`⇄`), 슬라이드 IT8 ICC 오버뷰 즉시 동기화 및 슬라이더 드래그 쓰로틀링을 추가했습니다.
+  - 스캔 중단 직후 `eject_film()`의 `needs_recovery`/파이프 복구→재오픈/`0x05/2C` 시퀀스 복구, `validate_icc_profile()`의 v4 `mAB` 하이브리드 Matrix+Shaper 폴백, IT8 그레이 패치(`GS*`) NaN 필터링을 보강했으며 신규 회귀 테스트 13종을 추가해 전체 자동 테스트 스위트를 총 **145종**(13개 테스트 모듈)으로 확장했습니다.
+
 ## [v1.4.1] - 2026-12-26
 ### Added / Fixed / Changed
 - **SA-30 자동 롤 인덱싱 정밀화 및 `37.84 mm` 풀프레임 경계 보존 (`coolscan/roll_scan.py`, `coolscan/gui/main_window.py`, `tests/test_sa30_roll_phase2.py`)**:
