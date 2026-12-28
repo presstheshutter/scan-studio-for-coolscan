@@ -173,59 +173,79 @@ class TestSA30UxPhase3(unittest.TestCase):
         self.assertFalse(fin2[-1][0])
 
     def test_headless_gui_contact_sheet_retry_failed_width_and_xpan(self) -> None:
-        win = CoolscanMainWindow()
-        try:
-            # 1. Width invariant in default SA-21 mode
-            self.assertLessEqual(win.minimumSizeHint().width(), 1340)
+        import tempfile
+        from PyQt5.QtCore import QCoreApplication, QSettings
 
-            # 2. Switch to simulation SA-30 and verify width invariant & auto contact sheet
-            win._chk_sim.setChecked(True)
-            self.assertLessEqual(win.minimumSizeHint().width(), 1340)
-            win._combo_sim_adapter.setCurrentIndex(win._combo_sim_adapter.findData("SA-30"))
-            self.assertLessEqual(win.minimumSizeHint().width(), 1340)
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "sa30_ux_contact.ini")
+            settings = QSettings(ini_path, QSettings.IniFormat)
+            settings.setValue("app/auto_preview", False)
+            win = CoolscanMainWindow(
+                initial_simulation=False,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=settings,
+            )
+            try:
+                # 1. Width invariant in default SA-21 mode
+                self.assertLessEqual(win.minimumSizeHint().width(), 1340)
 
-            sim30 = SimulatedCoolscanScanner(adapter_model="SA-30", roll_frames=36)
-            ov = sim30.scan_strip_overview(dpi=97, length_mm=sim30.strip_length_mm, height_mm=sim30.max_x_mm)
-            win._on_strip_ready(ov)
-            self.assertEqual(win._strip_view_stack.currentIndex(), 1)
-            self.assertEqual(win._contact_sheet.tile_count(), 36)
-            self.assertGreaterEqual(win._strip_canvas.frames[0].length_mm, 37.5)
-            self.assertLessEqual(win._strip_canvas.frames[0].length_mm, 37.84)
-            self.assertEqual(win._btn_toggle_contact_sheet.text(), "스트립 뷰")
-            self.assertLessEqual(win.minimumSizeHint().width(), 1340)
+                # 2. Switch to simulation SA-30 and verify width invariant & auto contact sheet
+                win._chk_sim.setChecked(True)
+                self.assertLessEqual(win.minimumSizeHint().width(), 1340)
+                win._combo_sim_adapter.setCurrentIndex(win._combo_sim_adapter.findData("SA-30"))
+                self.assertLessEqual(win.minimumSizeHint().width(), 1340)
 
-            # Toggle checkbox in contact sheet -> syncs to FrameBox.enabled
-            win._on_contact_sheet_frame_toggled(0, False)
-            self.assertFalse(win._strip_canvas.frames[0].enabled)
+                sim30 = SimulatedCoolscanScanner(adapter_model="SA-30", roll_frames=36)
+                ov = sim30.scan_strip_overview(dpi=97, length_mm=sim30.strip_length_mm, height_mm=sim30.max_x_mm)
+                win._on_strip_ready(ov)
+                self.assertEqual(win._strip_view_stack.currentIndex(), 1)
+                self.assertEqual(win._contact_sheet.tile_count(), 36)
+                self.assertGreaterEqual(win._strip_canvas.frames[0].length_mm, 37.5)
+                self.assertLessEqual(win._strip_canvas.frames[0].length_mm, 37.84)
+                self.assertEqual(win._btn_toggle_contact_sheet.text(), "스트립 뷰")
+                self.assertLessEqual(win.minimumSizeHint().width(), 1340)
 
-            # Toggle back to strip view
-            win._set_contact_sheet_view(False)
-            self.assertEqual(win._strip_view_stack.currentIndex(), 0)
-            self.assertEqual(win._btn_toggle_contact_sheet.text(), "컨택트 시트")
+                # Toggle checkbox in contact sheet -> syncs to FrameBox.enabled
+                win._on_contact_sheet_frame_toggled(0, False)
+                self.assertFalse(win._strip_canvas.frames[0].enabled)
 
-            # 3. Failed-cut tracking & selective retry
-            win._on_frame_failed(2, "seek timeout")
-            self.assertFalse(win._btn_retry_failed.isHidden())
-            self.assertIn("1컷", win._btn_retry_failed.text())
-            with patch.object(win, "_start_worker") as spy_start:
-                win._on_retry_failed_clicked()
-                self.assertEqual(spy_start.call_count, 1)
-                retry_frames = spy_start.call_args.kwargs.get("frames", [])
-                self.assertEqual([f.index for f in retry_frames], [2])
+                # Toggle back to strip view
+                win._set_contact_sheet_view(False)
+                self.assertEqual(win._strip_view_stack.currentIndex(), 0)
+                self.assertEqual(win._btn_toggle_contact_sheet.text(), "컨택트 시트")
 
-            win._on_frame_scanned(2, _make_dummy_scan_result(y_mm=40.0), 36.0)
-            self.assertTrue(win._btn_retry_failed.isHidden())
+                # 3. Failed-cut tracking & selective retry
+                win._on_frame_failed(2, "seek timeout")
+                self.assertFalse(win._btn_retry_failed.isHidden())
+                self.assertIn("1컷", win._btn_retry_failed.text())
+                with patch.object(win, "_start_worker") as spy_start:
+                    win._on_retry_failed_clicked()
+                    self.assertEqual(spy_start.call_count, 1)
+                    retry_frames = spy_start.call_args.kwargs.get("frames", [])
+                    self.assertEqual([f.index for f in retry_frames], [2])
 
-            # 4. SA-30 XPan preset scales beyond 3 cuts across full roll
-            win._apply_xpan_preset()
-            self.assertGreater(len(win._strip_canvas.frames), 3)
+                win._on_frame_scanned(2, _make_dummy_scan_result(y_mm=40.0), 36.0)
+                self.assertTrue(win._btn_retry_failed.isHidden())
 
-            # 5. Switch back to SA-21 -> XPan remains exact 3 cuts
-            win._combo_sim_adapter.setCurrentIndex(win._combo_sim_adapter.findData("SA-21"))
-            win._apply_xpan_preset()
-            self.assertEqual(len(win._strip_canvas.frames), 3)
-        finally:
-            win.close()
+                # 4. SA-30 XPan preset scales beyond 3 cuts across full roll
+                win._apply_xpan_preset()
+                self.assertGreater(len(win._strip_canvas.frames), 3)
+
+                # 5. Switch back to SA-21 -> XPan remains exact 3 cuts
+                win._combo_sim_adapter.setCurrentIndex(win._combo_sim_adapter.findData("SA-21"))
+                win._apply_xpan_preset()
+                self.assertEqual(len(win._strip_canvas.frames), 3)
+            finally:
+                win._poll_timer.stop()
+                win._preview_debounce_timer.stop()
+                for attr in ("_worker", "_poll_worker"):
+                    th = getattr(win, attr, None)
+                    if th is not None and th.isRunning():
+                        th.wait(5000)
+                win.close()
+                win.deleteLater()
+                QCoreApplication.processEvents()
 
     def test_glassless_once_per_holder_af_warning_and_width_invariant(self) -> None:
         import tempfile

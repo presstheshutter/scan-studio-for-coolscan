@@ -547,37 +547,61 @@ class TestSA30RollPhase2(unittest.TestCase):
         self.assertIn("F2", finished[-1][1])
 
     def test_headless_gui_sa30_simulator_auto_index_and_restore_sa21(self) -> None:
+        from PyQt5.QtCore import QCoreApplication, QSettings
         from PyQt5.QtWidgets import QApplication
 
-        _app = QApplication.instance() or QApplication([])
-        win = CoolscanMainWindow()
-        try:
-            win._chk_sim.setChecked(True)
-            idx_sa30 = win._combo_sim_adapter.findData("SA-30")
-            self.assertGreaterEqual(idx_sa30, 0)
-            win._combo_sim_adapter.setCurrentIndex(idx_sa30)
-
-            self.assertIn("SA-30 (40컷)", win._status_badge.text())
-            self.assertEqual(win._btn_diag.text(), "SA-30 진단")
-            self.assertEqual(win._btn_scan_strip.text(), "롤 프리뷰 스캔 (SA-30)")
-
-            ov = win.sim_scanner.scan_strip_overview(
-                dpi=97,
-                length_mm=win.sim_scanner.strip_length_mm,
-                height_mm=win.sim_scanner.max_x_mm,
+        global _QAPP_REF
+        _QAPP_REF = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "sa30_phase2.ini")
+            win = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
             )
-            win._on_strip_ready(ov)
-            self.assertEqual(len(win._strip_canvas.frames), 36)
+            try:
+                for _ in range(50):
+                    QCoreApplication.processEvents()
+                    if win._worker is not None and win._worker.isRunning():
+                        win._worker.wait(5000)
+                        QCoreApplication.processEvents()
+                        continue
+                    break
+                win._chk_sim.setChecked(True)
+                idx_sa30 = win._combo_sim_adapter.findData("SA-30")
+                self.assertGreaterEqual(idx_sa30, 0)
+                win._combo_sim_adapter.setCurrentIndex(idx_sa30)
 
-            # Switch back to SA-21 and confirm 6-cut default behavior restores cleanly
-            idx_sa21 = win._combo_sim_adapter.findData("SA-21")
-            win._combo_sim_adapter.setCurrentIndex(idx_sa21)
-            self.assertEqual(win._btn_diag.text(), "SA-21 진단")
-            self.assertEqual(win._btn_scan_strip.text(), "통스트립 프리뷰 스캔 (100 DPI)")
-            self.assertEqual(win.sim_scanner.profile.max_slots, 6)
-            self.assertEqual(win.sim_scanner.strip_length_mm, 232.0)
-        finally:
-            win.close()
+                self.assertIn("SA-30 (40컷)", win._status_badge.text())
+                self.assertEqual(win._btn_diag.text(), "SA-30 진단")
+                self.assertEqual(win._btn_scan_strip.text(), "롤 프리뷰 스캔 (SA-30)")
+
+                ov = win.sim_scanner.scan_strip_overview(
+                    dpi=97,
+                    length_mm=win.sim_scanner.strip_length_mm,
+                    height_mm=win.sim_scanner.max_x_mm,
+                )
+                win._on_strip_ready(ov)
+                self.assertEqual(len(win._strip_canvas.frames), 36)
+
+                # Switch back to SA-21 and confirm 6-cut default behavior restores cleanly
+                idx_sa21 = win._combo_sim_adapter.findData("SA-21")
+                win._combo_sim_adapter.setCurrentIndex(idx_sa21)
+                self.assertEqual(win._btn_diag.text(), "SA-21 진단")
+                self.assertEqual(win._btn_scan_strip.text(), "통스트립 프리뷰 스캔 (100 DPI)")
+                self.assertEqual(win.sim_scanner.profile.max_slots, 6)
+                self.assertEqual(win.sim_scanner.strip_length_mm, 232.0)
+            finally:
+                win._poll_timer.stop()
+                win._preview_debounce_timer.stop()
+                for attr in ("_worker", "_poll_worker"):
+                    th = getattr(win, attr, None)
+                    if th is not None and th.isRunning():
+                        th.wait(5000)
+                win.close()
+                win.deleteLater()
+                QCoreApplication.processEvents()
 
     def test_detect_roll_frames_dense_negative_highlights_and_mechanical_jitter(self) -> None:
         # Reproduce real B&W roll failure: dense overexposed sky (raw_mean < 0.01) mid-roll

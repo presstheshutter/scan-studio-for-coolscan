@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import os
+import os
 from pathlib import Path
 import struct
 import sys
+import tempfile
 import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -285,48 +289,65 @@ class TestSA30AdapterPhase1(unittest.TestCase):
         self.assertTrue(sim_sa30.is_strip_feeder_adapter)
 
     def test_headless_gui_sa30_badge_and_labels(self) -> None:
+        from PyQt5.QtCore import QCoreApplication, QSettings
         from PyQt5.QtWidgets import QApplication
         from coolscan.gui.main_window import CoolscanMainWindow
 
-        _app = QApplication.instance() or QApplication([])
-        win = CoolscanMainWindow()
-        try:
-            win._simulation_mode = False
-            sc = win.real_scanner
-            tr_sa30 = MockAdapterTransport(
-                product="LS-4000 ED",
-                bus_type="firewire",
-                adapter_text="36Strip",
-                max_slots=40,
-                max_bits=14,
+        global _QAPP_REF
+        _QAPP_REF = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "sa30_adapter.ini")
+            win = CoolscanMainWindow(
+                initial_simulation=False,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
             )
-            sc.transport = tr_sa30
-            snap_sa30 = sc.collect_diagnostics()
-            win._on_diagnostics_ready(snap_sa30)
+            try:
+                win._simulation_mode = False
+                sc = win.real_scanner
+                tr_sa30 = MockAdapterTransport(
+                    product="LS-4000 ED",
+                    bus_type="firewire",
+                    adapter_text="36Strip",
+                    max_slots=40,
+                    max_bits=14,
+                )
+                sc.transport = tr_sa30
+                snap_sa30 = sc.collect_diagnostics()
+                win._on_diagnostics_ready(snap_sa30)
 
-            self.assertIn("SA-30 (40컷)", win._status_badge.text())
-            self.assertIn("36Strip", win._status_badge.toolTip())
-            self.assertEqual(win._btn_diag.text(), "SA-30 진단")
-            self.assertEqual(win._btn_scan_strip.text(), "롤 프리뷰 스캔 (SA-30)")
-            self.assertEqual(win._strip_len_mm, 1524.0)
+                self.assertIn("SA-30 (40컷)", win._status_badge.text())
+                self.assertIn("36Strip", win._status_badge.toolTip())
+                self.assertEqual(win._btn_diag.text(), "SA-30 진단")
+                self.assertEqual(win._btn_scan_strip.text(), "롤 프리뷰 스캔 (SA-30)")
+                self.assertEqual(win._strip_len_mm, 1524.0)
 
-            # Switch back to SA-21 and confirm labels restore cleanly
-            tr_sa21 = MockAdapterTransport(
-                product="LS-4000 ED",
-                bus_type="firewire",
-                adapter_text="6Strip",
-                max_slots=6,
-                max_bits=14,
-            )
-            sc.transport = tr_sa21
-            snap_sa21 = sc.collect_diagnostics()
-            win._on_diagnostics_ready(snap_sa21)
+                # Switch back to SA-21 and confirm labels restore cleanly
+                tr_sa21 = MockAdapterTransport(
+                    product="LS-4000 ED",
+                    bus_type="firewire",
+                    adapter_text="6Strip",
+                    max_slots=6,
+                    max_bits=14,
+                )
+                sc.transport = tr_sa21
+                snap_sa21 = sc.collect_diagnostics()
+                win._on_diagnostics_ready(snap_sa21)
 
-            self.assertEqual(win._btn_diag.text(), "SA-21 진단")
-            self.assertEqual(win._btn_scan_strip.text(), "통스트립 프리뷰 스캔 (100 DPI)")
-            self.assertEqual(win._strip_len_mm, 232.0)
-        finally:
-            win.close()
+                self.assertEqual(win._btn_diag.text(), "SA-21 진단")
+                self.assertEqual(win._btn_scan_strip.text(), "통스트립 프리뷰 스캔 (100 DPI)")
+                self.assertEqual(win._strip_len_mm, 232.0)
+            finally:
+                win._poll_timer.stop()
+                win._preview_debounce_timer.stop()
+                for attr in ("_worker", "_poll_worker"):
+                    th = getattr(win, attr, None)
+                    if th is not None and th.isRunning():
+                        th.wait(5000)
+                win.close()
+                win.deleteLater()
+                QCoreApplication.processEvents()
 
 
 if __name__ == "__main__":
