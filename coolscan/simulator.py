@@ -14,6 +14,7 @@ try:
 except Exception:  # pragma: no cover
     cv2 = None
 
+from .analog_gain import apply_analog_gain_to_exposures, snap_analog_gain_ev
 from .hdr_exposure import merge_dual_exposure
 from .panorama import (
     DEFAULT_MAX_PANORAMA_MM,
@@ -538,8 +539,11 @@ class SimulatedCoolscanScanner:
         fast_scan: bool = True,
         locked_exposures: Optional[dict[int, int]] = None,
         is_it8: bool = False,
+        analog_gain_ev: float = 0.0,
     ) -> ScanResult:
         del skip_ae, film_type, fast_scan, is_it8
+        eff_analog_gain_ev = snap_analog_gain_ev(analog_gain_ev)
+        analog_mult = float(2.0 ** eff_analog_gain_ev) if eff_analog_gain_ev > 0.01 else 1.0
         valid_locked: Optional[dict[int, int]] = None
         if isinstance(locked_exposures, dict):
             parsed: dict[int, int] = {}
@@ -590,6 +594,7 @@ class SimulatedCoolscanScanner:
                 dual_exposure=do_dual_exp,
                 dual_exposure_ev=eff_dual_ev,
                 locked_exposures=valid_locked,
+                analog_gain_ev=eff_analog_gain_ev,
                 t0=t0,
             )
 
@@ -655,6 +660,11 @@ class SimulatedCoolscanScanner:
                 else None
             )
 
+        if eff_analog_gain_ev > 0.01:
+            rgb_u16 = np.clip(np.rint(rgb_u16.astype(np.float32) * np.float32(analog_mult)), 0.0, 65535.0).astype(
+                np.uint16
+            )
+
         if bit_depth <= 8:
             rgb_out = (rgb_u16 >> 8).astype(np.uint8)
             ir_out = (ir_u16 >> 8).astype(np.uint8) if ir_u16 is not None else None
@@ -675,7 +685,7 @@ class SimulatedCoolscanScanner:
                 progress_cb=None,
                 cancel_event=cancel_event,
             )
-            gain = float(2.0 ** eff_dual_ev)
+            gain = float(2.0 ** (eff_analog_gain_ev + eff_dual_ev))
             high_f = np.clip(
                 high_u16.astype(np.float32) * np.float32(gain / 65535.0) + np.float32(0.004),
                 0.0,
@@ -697,6 +707,17 @@ class SimulatedCoolscanScanner:
             rgb_out, dual_diag = merge_dual_exposure(rgb_out, high_out, ev_offset=eff_dual_ev)
             dual_info = asdict(dual_diag)
 
+        sim_exposures: Optional[dict[int, int]] = None
+        if valid_locked is not None:
+            sim_exposures = apply_analog_gain_to_exposures(
+                valid_locked, self.profile.model_key, eff_analog_gain_ev
+            )
+        elif eff_analog_gain_ev > 0.01:
+            base_slide = {1: 58566, 2: 53629, 3: 45359}
+            sim_exposures = apply_analog_gain_to_exposures(
+                base_slide, self.profile.model_key, eff_analog_gain_ev
+            )
+
         effective_bpp = self.profile.max_bits if bit_depth > 8 else 8
         return ScanResult(
             rgb=rgb_out,
@@ -712,10 +733,11 @@ class SimulatedCoolscanScanner:
             elapsed_s=time.perf_counter() - t0,
             focus_pos=focus_pos,
             multisampling=effective_samples,
-            exposures=dict(valid_locked) if valid_locked is not None else None,
+            exposures=sim_exposures,
             dual_exposure=do_dual_exp,
             dual_exposure_ev=eff_dual_ev,
             dual_exposure_info=dual_info,
+            analog_gain_ev=eff_analog_gain_ev,
         )
 
     def _scan_panorama_simulated(
@@ -736,6 +758,7 @@ class SimulatedCoolscanScanner:
         dual_exposure: bool = False,
         dual_exposure_ev: float = 1.5,
         locked_exposures: Optional[dict[int, int]] = None,
+        analog_gain_ev: float = 0.0,
         t0: float,
     ) -> ScanResult:
         if dual_exposure:
@@ -842,6 +865,14 @@ class SimulatedCoolscanScanner:
         if progress_cb:
             progress_cb(1.0, "파노라마 스캔 완료")
 
+        eff_analog_gain_ev = snap_analog_gain_ev(analog_gain_ev)
+        if eff_analog_gain_ev > 0.01:
+            analog_mult = float(2.0 ** eff_analog_gain_ev)
+            max_v = 65535.0 if full_rgb.dtype == np.uint16 else 255.0
+            full_rgb = np.clip(
+                np.rint(full_rgb.astype(np.float32) * np.float32(analog_mult)), 0.0, max_v
+            ).astype(full_rgb.dtype)
+
         pano_dual_info: Optional[dict] = None
         if dual_exposure:
             gain = float(2.0 ** max(0.25, float(dual_exposure_ev)))
@@ -857,6 +888,17 @@ class SimulatedCoolscanScanner:
                 high_p = np.clip(np.rint(high_f * 255.0), 0.0, 255.0).astype(np.uint8)
             full_rgb, p_diag = merge_dual_exposure(full_rgb, high_p, ev_offset=float(dual_exposure_ev))
             pano_dual_info = asdict(p_diag)
+
+        sim_exposures: Optional[dict[int, int]] = None
+        if locked_exposures is not None:
+            sim_exposures = apply_analog_gain_to_exposures(
+                locked_exposures, self.profile.model_key, eff_analog_gain_ev
+            )
+        elif eff_analog_gain_ev > 0.01:
+            base_slide = {1: 58566, 2: 53629, 3: 45359}
+            sim_exposures = apply_analog_gain_to_exposures(
+                base_slide, self.profile.model_key, eff_analog_gain_ev
+            )
 
         effective_bpp = self.profile.max_bits if bit_depth > 8 else 8
         return ScanResult(
@@ -875,10 +917,11 @@ class SimulatedCoolscanScanner:
             multisampling=effective_samples,
             tile_count=n_tiles,
             stitch_info={"seams": [asdict(s) for s in seam_stats]},
-            exposures=dict(locked_exposures) if locked_exposures is not None else None,
+            exposures=sim_exposures,
             dual_exposure=bool(dual_exposure),
             dual_exposure_ev=float(dual_exposure_ev) if dual_exposure else 0.0,
             dual_exposure_info=pano_dual_info,
+            analog_gain_ev=eff_analog_gain_ev,
         )
 
     def calibrate_strip_y_offset(

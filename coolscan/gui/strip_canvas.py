@@ -80,6 +80,7 @@ class StripCanvasWidget(QWidget):
         self.frames: list[FrameBox] = []
         self.selected_idx: int = -1
         self._frame_annotations: dict[int, tuple[int, str, bool]] = {}
+        self._frame_flips: dict[int, bool] = {}
 
         self._zoom: float = 1.0
         self._drag_mode: Optional[str] = None  # 'move', 'left', 'right', 'top', 'bottom'
@@ -125,8 +126,13 @@ class StripCanvasWidget(QWidget):
         )
         self.update()
 
-    def set_frame_annotations(self, annotations: dict[int, tuple[int, str, bool]]) -> None:
+    def set_frame_annotations(
+        self,
+        annotations: dict[int, tuple[int, str, bool]],
+        flips: Optional[dict[int, bool]] = None,
+    ) -> None:
         self._frame_annotations = dict(annotations)
+        self._frame_flips = dict(flips) if flips is not None else {}
         self.update()
 
     def zoom_level(self) -> float:
@@ -579,12 +585,15 @@ class StripCanvasWidget(QWidget):
             rot_deg = int(ann[0]) % 360
             cmyd_txt = str(ann[1])
             has_slider = bool(ann[2]) if len(ann) > 2 else False
+            flip_h = bool(self._frame_flips.get(box.index, False))
 
             # Frame index pill tag above top-left corner
             base_tag = f"{box.label()} · {n_tiles}T" if is_pano else box.label()
             if rot_deg != 0:
                 rot_short = {90: "⟳90°", 180: "180°", 270: "⟲270°"}.get(rot_deg, f"{rot_deg}°")
                 base_tag = f"{base_tag} {rot_short}"
+            if flip_h:
+                base_tag = f"{base_tag} ⇄"
             tag = base_tag + ("" if box.enabled else " (제외)")
             tag_w = max(34.0, tag_fm.horizontalAdvance(tag) + 12.0)
             tag_x = min(r.left(), max(4.0, float(self.width()) - tag_w - 4.0))

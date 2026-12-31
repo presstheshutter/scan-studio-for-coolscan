@@ -20,6 +20,10 @@ try:
 except Exception:  # pragma: no cover
     cv2 = None
 
+from .analog_gain import (
+    apply_analog_gain_to_exposures,
+    snap_analog_gain_ev,
+)
 from .hdr_exposure import (
     DualExposureConfig,
     DualExposureDiagnostics,
@@ -1726,6 +1730,9 @@ class CoolscanScanner:
         reserved = False
         try:
             self.open()
+            if getattr(self.transport, "needs_recovery", False):
+                self._log_debug("eject_film", {"stage": "pre_eject_needs_recovery"})
+                self.recover_pipe()
             self.transport.set_timeouts(read_s=60, write_s=30)
 
             try:
@@ -1733,7 +1740,26 @@ class CoolscanScanner:
             except TransportError as exc:
                 if self._is_cancel_exception(exc, cancel_event):
                     raise InterruptedError("사용자 요청으로 필름 배출이 중단되었습니다.") from exc
+                self._log_debug("eject_film", {"stage": "pre_tur_transport_recover", "error": repr(exc)})
                 self.recover_pipe()
+                try:
+                    pre_tur, _ = self._wait_eject_settle(timeout_s=10.0, cancel_event=cancel_event)
+                except TransportError as exc2:
+                    if self._is_cancel_exception(exc2, cancel_event):
+                        raise InterruptedError("사용자 요청으로 필름 배출이 중단되었습니다.") from exc2
+                    self._log_debug("eject_film", {"stage": "pre_tur_reopen", "error": repr(exc2)})
+                    try:
+                        self.close()
+                    except Exception:
+                        pass
+                    self.open()
+                    self.recover_pipe()
+                    self.transport.set_timeouts(read_s=60, write_s=30)
+                    pre_tur, _ = self._wait_eject_settle(timeout_s=10.0, cancel_event=cancel_event)
+
+            if self._is_command_sequence_error(pre_tur):
+                self._log_debug("eject_film", {"stage": "pre_tur_05_2c_abort", "pre_tur": pre_tur.summary_ko()})
+                self._cleanup_after_abort(needs_transport_recover=False)
                 pre_tur, _ = self._wait_eject_settle(timeout_s=10.0, cancel_event=cancel_event)
 
             if pre_tur.is_init_required:
@@ -3565,6 +3591,7 @@ class CoolscanScanner:
         fast_scan: bool = True,
         locked_exposures: Optional[dict[int, int]] = None,
         is_it8: bool = False,
+        analog_gain_ev: float = 0.0,
     ) -> ScanResult:
         """Execute a single continuous scan (SET WINDOW 1회 → SCAN 1회 → READ 루프 → 단일 이미지 반환)."""
         t0 = time.perf_counter()
@@ -3610,6 +3637,7 @@ class CoolscanScanner:
                 fast_scan=fast_scan,
                 locked_exposures=locked_exposures,
                 is_it8=is_it8,
+                analog_gain_ev=analog_gain_ev,
                 t0=t0,
             )
 
@@ -3696,6 +3724,7 @@ class CoolscanScanner:
             f"bd_starts={bd_starts}"
         )
 
+        eff_analog_gain_ev = snap_analog_gain_ev(analog_gain_ev)
         self._log_debug("scan_window", {
             "adapter": self.display_adapter_name(),
             "requested_mm": f"x={x_mm:.2f}, y={y_mm:.2f}, w={w_mm:.2f}, h={h_mm:.2f}, dpi={dpi}, bpp={bit_depth}",
@@ -3703,6 +3732,7 @@ class CoolscanScanner:
             "slot6_corr_mm": f"{slot6_corr_mm:+.2f}",
             "overview_lead_mm": f"{lead_mm:.2f}",
             "skip_ae": skip_ae,
+            "analog_gain_ev": f"+{eff_analog_gain_ev:.2f}",
             "target_vs_hw_mud": target_vs_hw_str,
         })
 
@@ -3777,6 +3807,20 @@ class CoolscanScanner:
                         real_dpi=real_dpi,
                         cancel_event=cancel_event,
                     )
+
+            if eff_analog_gain_ev > 0.01:
+                base_before_gain = dict(exposures)
+                exposures = apply_analog_gain_to_exposures(
+                    exposures,
+                    self.profile.model_key,
+                    eff_analog_gain_ev,
+                )
+                self._log_debug("analog_gain", {
+                    "model": self.profile.model_key,
+                    "ev": f"+{eff_analog_gain_ev:.2f}",
+                    "base": base_before_gain,
+                    "applied": exposures,
+                })
 
             do_dual_exp = bool(dual_exposure and not fast_preview)
             eff_dual_ev = max(0.25, float(dual_exposure_ev)) if do_dual_exp else 0.0
@@ -4035,6 +4079,7 @@ class CoolscanScanner:
                 dual_exposure=do_dual_exp,
                 dual_exposure_ev=reported_dual_ev,
                 dual_exposure_info=dual_exp_info,
+                analog_gain_ev=eff_analog_gain_ev,
             )
 
         except BaseException as exc:
@@ -4073,6 +4118,7 @@ class CoolscanScanner:
         fast_scan: bool = True,
         locked_exposures: Optional[dict[int, int]] = None,
         is_it8: bool = False,
+        analog_gain_ev: float = 0.0,
         t0: Optional[float] = None,
     ) -> ScanResult:
         """Execute multi-tile seamless panorama scan (>37.84mm) with single center AF/AE lock and raw RGB+IR stitch."""
@@ -4285,6 +4331,21 @@ class CoolscanScanner:
                     real_dpi=real_dpi,
                     cancel_event=cancel_event,
                 )
+
+            eff_analog_gain_ev = snap_analog_gain_ev(analog_gain_ev)
+            if eff_analog_gain_ev > 0.01:
+                base_before_gain = dict(exposures)
+                exposures = apply_analog_gain_to_exposures(
+                    exposures,
+                    self.profile.model_key,
+                    eff_analog_gain_ev,
+                )
+                self._log_debug("analog_gain_panorama", {
+                    "model": self.profile.model_key,
+                    "ev": f"+{eff_analog_gain_ev:.2f}",
+                    "base": base_before_gain,
+                    "applied": exposures,
+                })
 
             do_dual_exp = bool(dual_exposure and not fast_preview)
             eff_dual_ev = max(0.25, float(dual_exposure_ev)) if do_dual_exp else 0.0
@@ -4583,6 +4644,7 @@ class CoolscanScanner:
                 dual_exposure=do_dual_exp,
                 dual_exposure_ev=reported_dual_ev,
                 dual_exposure_info=pano_dual_info,
+                analog_gain_ev=eff_analog_gain_ev,
             )
         except BaseException as exc:
             self._log_debug("scan_panorama_error", {"error": repr(exc)})
@@ -5350,7 +5412,22 @@ class CoolscanScanner:
             pr_ds = pr_roi[np.ix_(ys, xs)].astype(np.float32)
 
         ov_f = ov_roi.astype(np.float32)
+
+        # Estimate per-channel whole-strip opaque dark floor (0.5th percentile across the full overview,
+        # where opaque holder rails / black slide borders live). Used as a safety ceiling for affine
+        # dark-offset subtraction and as a conservative fallback when the probe lands on a flat scene.
+        strip_floors: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
+        total_ov_px = int(h_ov) * int(w_ov)
+        if total_ov_px >= 64:
+            stride = max(1, total_ov_px // 4096)
+            flat_ov = ov_rgb.reshape(-1, ov_rgb.shape[2])[::stride, :3]
+            if flat_ov.shape[0] > 0:
+                p05 = np.percentile(flat_ov, 0.5, axis=0)
+                for idx, wid in enumerate((1, 2, 3)):
+                    strip_floors[wid] = float(p05[idx])
+
         scales: dict[int, float] = {}
+        dark_floors: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
         measured_gains: dict[int, float] = {}
         for idx, wid in enumerate((1, 2, 3)):
             p_ch = pr_ds[..., idx]
@@ -5362,24 +5439,67 @@ class CoolscanScanner:
                 scales[wid] = 1.0
                 measured_gains[wid] = 1.0
                 continue
-            valid = (p_ch >= 200.0) & (p_ch <= 58000.0) & (o_ch >= 200.0) & (o_ch <= 58000.0)
-            if int(np.count_nonzero(valid)) < max(8, int(p_ch.size * 0.15)):
-                valid = (p_ch >= 80.0) & (p_ch <= 63000.0) & (o_ch >= 80.0) & (o_ch <= 63000.0)
-            if int(np.count_nonzero(valid)) < 4:
+            valid = (p_ch >= 100.0) & (p_ch <= 58000.0) & (o_ch >= 100.0) & (o_ch <= 58000.0)
+            if int(np.count_nonzero(valid)) < 12:
+                valid = (p_ch >= 40.0) & (p_ch <= 63000.0) & (o_ch >= 40.0) & (o_ch <= 63000.0)
+            n_valid = int(np.count_nonzero(valid))
+            if n_valid < 12:
                 scales[wid] = 1.0
                 measured_gains[wid] = round(e_ref / e_ov, 4)
                 continue
-            raw_pr_over_ov = float(np.sum(p_ch[valid])) / max(1.0, float(np.sum(o_ch[valid])))
-            scale_c = raw_pr_over_ov * (e_ref / e_pr)
-            scale_c = float(max(0.15, min(10.0, scale_c)))
-            scales[wid] = scale_c
-            measured_gains[wid] = round(e_ref / max(1.0, e_ov * scale_c), 4)
 
-        if any(abs(scales[w] - 1.0) > 0.02 for w in (1, 2, 3)):
+            exp_ratio = e_ref / e_pr
+            ov_vals = o_ch[valid].astype(np.float64)
+            pt_vals = p_ch[valid].astype(np.float64) * exp_ratio
+            sum_o = float(np.sum(ov_vals))
+            sum_p = float(np.sum(pt_vals))
+            pure_scale = float(max(0.15, min(10.0, sum_p / sum_o))) if sum_o > 1.0 else 1.0
+
+            # Robust 10th/90th-percentile affine fit (`pt = scale * (ov - dark_ov)`) when ROI has
+            # sufficient dynamic range (`ov_hi - ov_lo >= 200 DN`) so multiplying by ~5.8x does not
+            # lift opaque slide blacks into washed-out gray.
+            order = np.argsort(ov_vals)
+            band = min(n_valid // 3, max(2, n_valid // 10))
+            ov_lo = float(np.mean(ov_vals[order[:band]]))
+            pt_lo = float(np.mean(pt_vals[order[:band]]))
+            ov_hi = float(np.mean(ov_vals[order[n_valid - band :]]))
+            pt_hi = float(np.mean(pt_vals[order[n_valid - band :]]))
+
+            chosen_dark = 0.0
+            chosen_scale = pure_scale
+            sf = strip_floors[wid]
+
+            if (ov_hi - ov_lo) >= 200.0 and (pt_hi - pt_lo) >= 200.0:
+                affine_scale = float(max(0.15, min(10.0, (pt_hi - pt_lo) / (ov_hi - ov_lo))))
+                intercept = pt_lo - affine_scale * ov_lo
+                if intercept < -20.0 and abs(affine_scale / pure_scale - 1.0) <= 0.35:
+                    raw_dark = (-intercept) / affine_scale
+                    ceiling = min(max(250.0, min(800.0, sf)), ov_lo * 0.90)
+                    clamped_dark = max(0.0, min(max(0.0, ceiling), raw_dark))
+                    if clamped_dark >= 4.0:
+                        chosen_dark = clamped_dark
+                        chosen_scale = affine_scale
+            elif pure_scale > 1.5 and 5.0 <= sf <= 450.0:
+                # Flat-ROI fallback: conservatively subtract 85% of opaque strip floor (< 0.7% raw DN).
+                d = min(sf * 0.85, 350.0)
+                adj_sum_o = float(np.sum(np.maximum(ov_vals - d, 0.0)))
+                if adj_sum_o > 1.0:
+                    chosen_dark = d
+                    chosen_scale = float(max(0.15, min(10.0, sum_p / adj_sum_o)))
+
+            dark_floors[wid] = chosen_dark
+            scales[wid] = chosen_scale
+            measured_gains[wid] = round(e_ref / max(1.0, e_ov * chosen_scale), 4)
+
+        needs_apply = any(abs(scales[w] - 1.0) > 0.02 for w in (1, 2, 3)) or any(
+            dark_floors[w] >= 4.0 for w in (1, 2, 3)
+        )
+        if needs_apply:
             out = np.empty_like(ov_rgb)
             for idx, wid in enumerate((1, 2, 3)):
+                shifted = np.maximum(ov_rgb[..., idx].astype(np.float32) - np.float32(dark_floors[wid]), np.float32(0.0))
                 out[..., idx] = np.clip(
-                    np.rint(ov_rgb[..., idx].astype(np.float32) * np.float32(scales[wid])),
+                    np.rint(shifted * np.float32(scales[wid])),
                     0.0,
                     65535.0,
                 ).astype(np.uint16)
@@ -6337,5 +6457,6 @@ class ScanResult:
     dual_exposure: bool = False
     dual_exposure_ev: float = 0.0
     dual_exposure_info: Optional[dict] = None
+    analog_gain_ev: float = 0.0
     film_ejected_after_overview: bool = False
     roll_trailer_reached: bool = False

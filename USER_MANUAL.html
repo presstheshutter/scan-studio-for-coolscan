@@ -2387,7 +2387,7 @@ tbody tr:hover {
         <td><code>IR 먼지/스크래치 자동 복구</code></td>
         <td>ON / OFF 체크박스</td>
         <td><strong>ON</strong></td>
-        <td>IR 채널 데이터가 포함된 컬러/슬라이드 스캔에서 먼지·스크래치 자동 인페인팅을 켜거나 끕니다.</td>
+        <td>IR 채널 데이터가 포함된 컬러/슬라이드 스캔에서 IR v4 전방향(0°~180°) 스크래치·굴절 할로 검출 및 동적 Telea 인페인팅을 켜거나 끕니다(은염 흑백 필름 자동 우회).</td>
       </tr>
       <tr>
         <td><code>IR 민감도</code></td>
@@ -2435,7 +2435,7 @@ tbody tr:hover {
     <div class="callout-title">추천 1롤(36컷) 빠른 작업 워크플로우</div>
     <ol>
       <li><strong>대표 컷 1장 기준 잡기</strong>: 같은 조명의 대표 프레임을 선택해 <code>필름 종류</code>, <code>색온도</code>, <code>틴트</code>, <code>채도</code>, <code>IR 민감도</code>를 맞춥니다.</li>
-      <li><strong>롤 전체에 복제</strong>: <code>이 보정값을 모든 프레임에 적용</code> 버튼을 눌러 현재 롤의 기본 톤을 한 번에 통일합니다.</li>
+      <li><strong>롤 전체에 복제 및 다음 스트립 고정</strong>: <code>보정값 일괄 적용 · 고정</code> 패널의 <code>이 보정값을 모든 프레임에 적용</code> 버튼으로 CMY·D와 슬라이더 보정값만 현재 스트립 전체에 적용하거나(컷별 회전/반전 유지), <strong><code>다음 스트립에도 보정값 고정</code></strong> / <strong><code>다음 스트립에도 회전 고정</code></strong>을 켜 배출 후 다음 스트립에도 자동 상속할 수 있습니다.</li>
       <li><strong>컷별 미세조정</strong>: 각 프레임을 넘기며 역광이나 실내 컷의 <code>노출 (EV)</code>과 <code>회전</code>만 살짝 다듬습니다.</li>
       <li><strong>저장하기</strong>: 한 장씩 내보낼 때는 <code>현재 프레임 즉시 파일 저장</code>을, 롤 전체를 한꺼번에 저장할 때는 <code>스캔된 전체 프레임 일괄 저장</code>을 클릭합니다.</li>
     </ol>
@@ -2457,7 +2457,7 @@ tbody tr:hover {
     <li><strong>ICC v2 (3D cLUT + Matrix+Shaper) 생성 · 검증 · 적용:</strong> <strong><code>ICC v2 프로파일 생성 &amp; 검증</code></strong>을 누르면 288개 코어 패치 기준 <code>17×17×17 A2B0 (mft2)</code> 3D cLUT + Matrix+Shaper 겸용 ICC v2.4 프로파일과 ΔE2000 평균/최대·그레이스케일 오차 리포트가 생성됩니다. 적용 시 사면체(Tetrahedral) 3D 보간, Bradford <code>wtpt → D50</code> 색순응, Adobe식 BPC 및 휘도 보존 소프트 색역 클리핑이 자동 적용됩니다.</li>
   </ol>
   <ul>
-    <li><strong><code>ICC 불러오기</code> / <code>해제</code>:</strong> 생성하거나 보유 중인 스캐너 입력 <code>.icc</code>/<code>.icm</code> 프로파일을 불러와 슬라이드 색 변환에 즉시 적용합니다(Tab 2 결과 뷰 상단 메타 배지에 <code>ICC (파일명 -&gt; 출력 색공간)</code> 표시).</li>
+    <li><strong><code>ICC 불러오기</code> / <code>해제</code>:</strong> 생성하거나 보유 중인 스캐너 입력 <code>.icc</code>/<code>.icm</code> 프로파일을 불러와 슬라이드 색 변환(리니어 공간 EV·CMY·D·WB 그레이딩 포함)과 Tab 1 오버뷰 화면에 즉시 동기화 적용합니다(Tab 2 결과 뷰 상단 메타 배지에 <code>ICC (파일명 -&gt; 출력 색공간)</code> 표시).</li>
     <li><strong><code>출력 색공간</code> (<code>sRGB</code> / <code>AdobeRGB</code> / <code>Display P3</code>) &amp; <code>ICC 프로파일 파일 임베드</code>:</strong> 16-bit 정밀 색 변환 후 16-bit TIFF(태그 34675) 및 JPEG 저장 시 선택한 출력 색공간 ICC 프로파일을 파일에 자동 임베드합니다.</li>
     <li><strong><code>슬라이드 자동 레벨</code> (기본 OFF · 슬라이드 전용):</strong> IT8 ICC를 사용하지 않을 때 켜면 암부·명부를 화면에 즉시 자동 스트레치합니다(<code>스트립 컬러,노출 잠금</code> ON 시 통스트립 전체 기준으로 동일 적용). ICC 프로파일 적용 중에는 정확한 색·계조 재현을 위해 자동으로 비활성화됩니다.</li>
   </ul>

@@ -2768,7 +2768,8 @@ def validate_icc_profile(icc_bytes_or_path: Union[bytes, str, Path]) -> tuple[bo
         if icc[16:20] != b"RGB ":
             return False, f"RGB 프로파일이 아닙니다 (색공간: {icc[16:20].decode('latin-1').strip()})."
         tags = _icc_tags(icc)
-        has_clut = any(t in tags for t in (b"A2B0", b"A2B1", b"A2B2"))
+        has_clut_tag = any(t in tags for t in (b"A2B0", b"A2B1", b"A2B2"))
+        parsed_clut = _parse_a2b_clut(icc, tags) if has_clut_tag else None
         has_matrix = _parse_matrix_shaper_from_tags(icc, tags) is not None
         from PIL import ImageCms
 
@@ -2777,12 +2778,17 @@ def validate_icc_profile(icc_bytes_or_path: Union[bytes, str, Path]) -> tuple[bo
             desc = ImageCms.getProfileDescription(prof).strip()
         except Exception:
             desc = ""
-        if has_clut and has_matrix:
+        if parsed_clut is not None and has_matrix:
             kind = "3D cLUT + Matrix+Shaper"
-        elif has_clut:
+        elif parsed_clut is not None:
+            kind = "3D cLUT"
+        elif has_matrix:
+            # Hybrid v4 (e.g. unsupported `mAB ` A2B0 tag) + valid Matrix+Shaper falls back cleanly.
+            kind = "Matrix+Shaper"
+        elif has_clut_tag:
             kind = "3D cLUT"
         else:
-            kind = "Matrix+Shaper"
+            return False, "지원되는 RGB 변환 태그(A2B0 또는 Matrix+Shaper)가 없습니다."
         ver = f"{icc[8]}.{icc[9] >> 4}"
         return True, f"유효한 ICC v{ver} 프로파일 ({kind}{', ' + desc if desc else ''})"
     except Exception as exc:
@@ -2909,12 +2915,15 @@ def apply_icc_profile_f32(
     src_icc: Union[bytes, str, Path],
     output_space: str = "sRGB",
     intent: int = 1,
+    linear_gain: float = 1.0,
+    linear_wb: Optional[Sequence[float]] = None,
 ) -> np.ndarray:
     """Convert linear device RGB float32 [0,1] through ``src_icc`` to gamma-encoded ``output_space`` float32.
 
     Supports standard ICC v2 ``A2B0``/``A2B1``/``A2B2`` (``mft2`` 16-bit / ``mft1`` 8-bit, ``XYZ``/``Lab`` PCS)
     with 6-simplex tetrahedral 3D interpolation, Bradford ``wtpt -> D50`` chromatic adaptation,
-    Adobe-style Black Point Compensation (BPC), and luminance-preserving soft gamut clipping,
+    Adobe-style Black Point Compensation (BPC), optional linear-space exposure/WB grading applied
+    strictly before luminance-preserving soft gamut clipping and output gamma encoding,
     while maintaining full compatibility with pure Matrix+Shaper profiles.
     """
     icc = _load_icc_bytes(src_icc)
@@ -2925,6 +2934,20 @@ def apply_icc_profile_f32(
     img = img[..., :3]
     d = _OUTPUT_SPACE_DEFS[space]
     M_dst_inv = np.linalg.inv(_primaries_matrix_d50(d["primaries"]))
+
+    eff_gain = float(linear_gain) if (math.isfinite(float(linear_gain)) and float(linear_gain) >= 0.0) else 1.0
+    if linear_wb is not None and len(linear_wb) >= 3:
+        wb_vals = [
+            float(v) if (math.isfinite(float(v)) and float(v) >= 0.0) else 1.0
+            for v in (linear_wb[0], linear_wb[1], linear_wb[2])
+        ]
+    else:
+        wb_vals = [1.0, 1.0, 1.0]
+    grade_scale = np.array(
+        [eff_gain * wb_vals[0], eff_gain * wb_vals[1], eff_gain * wb_vals[2]],
+        dtype=np.float32,
+    )
+    has_linear_grade = bool(np.any(np.abs(grade_scale - np.float32(1.0)) > np.float32(1e-6)))
 
     key = hashlib.sha1(icc).hexdigest()
     with _CACHE_LOCK:
@@ -2953,6 +2976,8 @@ def apply_icc_profile_f32(
             xyz = clut.eval_rgb_to_xyz_d50(flat_in[s : s + chunk])
             xyz_bpc = np.maximum(xyz * bpc_scale + bpc_off[None, :], 0.0).astype(np.float32)
             dst_lin = xyz_bpc @ md_t
+            if has_linear_grade:
+                dst_lin *= grade_scale[None, :]
             clipped = soft_gamut_clip_rgb(dst_lin)
             flat_out[s : s + chunk] = _encode_output(clipped, d["trc"])
         return flat_out.reshape(orig_shape)
@@ -2981,11 +3006,26 @@ def apply_icc_profile_f32(
             dst_lin = np.einsum("ij,...j->...i", M_total, lin).astype(np.float32)
         if float(np.max(np.abs(bpc_rgb_off))) > 1e-7:
             dst_lin = dst_lin + bpc_rgb_off.reshape((1,) * (dst_lin.ndim - 1) + (3,))
+        if has_linear_grade:
+            dst_lin = dst_lin * grade_scale.reshape((1,) * (dst_lin.ndim - 1) + (3,))
         clipped = soft_gamut_clip_rgb(dst_lin)
         return _encode_output(clipped, d["trc"])
 
     lut, nodes = _build_cms_lut(icc, space, intent)
-    return _trilinear(np.ascontiguousarray(img), lut, nodes)
+    out_enc = _trilinear(np.ascontiguousarray(img), lut, nodes)
+    if has_linear_grade:
+        if d["trc"] == "srgb":
+            lo_m = out_enc <= np.float32(0.04045)
+            out_lin = np.where(
+                lo_m,
+                out_enc / np.float32(12.92),
+                np.power(np.clip((out_enc + np.float32(0.055)) / np.float32(1.055), 0.0, None), np.float32(2.4)),
+            )
+        else:
+            out_lin = np.power(np.clip(out_enc, 0.0, 1.0), np.float32(563.0 / 256.0))
+        out_lin = out_lin * grade_scale.reshape((1,) * (out_lin.ndim - 1) + (3,))
+        return _encode_output(soft_gamut_clip_rgb(out_lin), d["trc"])
+    return out_enc
 
 
 # ---------------------------------------------------------------------------
@@ -3096,16 +3136,23 @@ class BuiltinMatrixShaperGenerator(IccProfileGenerator):
         profile_name: str = "Coolscan IT8",
     ) -> CalibrationResult:
         ids = [pid for pid in patch_set.patches_rgb if pid in IT8_CORE_PATCH_IDS and pid in ref.patches_xyz_d50]
-        gray_ids = [f"GS{g}" for g in range(IT8_GRAY_CELLS) if f"GS{g}" in patch_set.patches_rgb and f"GS{g}" in ref.patches_xyz_d50]
+        gray_ids = [
+            f"GS{g}"
+            for g in range(IT8_GRAY_CELLS)
+            if f"GS{g}" in patch_set.patches_rgb
+            and f"GS{g}" in ref.patches_xyz_d50
+            and np.all(np.isfinite(np.asarray(patch_set.patches_rgb[f"GS{g}"], dtype=np.float64)))
+            and np.all(np.isfinite(np.asarray(ref.patches_xyz_d50[f"GS{g}"], dtype=np.float64)))
+        ]
+        dev = np.array([patch_set.patches_rgb[p] for p in ids], dtype=np.float64) if ids else np.empty((0, 3), dtype=np.float64)
+        xyz = np.array([ref.patches_xyz_d50[p] for p in ids], dtype=np.float64) if ids else np.empty((0, 3), dtype=np.float64)
+        ok = (np.all(np.isfinite(dev), axis=1) & np.all(np.isfinite(xyz), axis=1)) if len(ids) else np.zeros(0, dtype=bool)
+        ids = [p for p, o in zip(ids, ok) if o]
+        dev, xyz = dev[ok], xyz[ok]
         if len(gray_ids) < 6 or len(ids) < 24:
             raise ValueError(
                 f"매칭되는 패치가 부족합니다 (전체 {len(ids)}개, 그레이 {len(gray_ids)}개). 코너 위치와 레퍼런스 파일을 확인해 주세요."
             )
-        dev = np.array([patch_set.patches_rgb[p] for p in ids], dtype=np.float64)
-        xyz = np.array([ref.patches_xyz_d50[p] for p in ids], dtype=np.float64)
-        ok = np.all(np.isfinite(dev), axis=1) & np.all(np.isfinite(xyz), axis=1)
-        ids = [p for p, o in zip(ids, ok) if o]
-        dev, xyz = dev[ok], xyz[ok]
 
         g_dev = np.array([patch_set.patches_rgb[p] for p in gray_ids], dtype=np.float64)
         g_y = np.array([ref.patches_xyz_d50[p][1] for p in gray_ids], dtype=np.float64)
