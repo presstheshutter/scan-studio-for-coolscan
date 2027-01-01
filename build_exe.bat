@@ -75,6 +75,13 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
+%PYTHON_CMD% -c "import sys; from PyInstaller.archive.readers import CArchiveReader; toc = CArchiveReader(sys.argv[1]).toc; sys.exit(0 if any(k.replace(chr(92), '/').lower().endswith('/platforms/qwindows.dll') for k in toc) else 1)" "dist\ScanStudioForCoolscan_v%APP_VERSION%.exe"
+if errorlevel 1 (
+    echo [오류] 빌드된 EXE 내부에 Qt Windows 플랫폼 플러그인(qwindows.dll)이 누락되었습니다.
+    endlocal
+    pause
+    exit /b 1
+)
 endlocal
 echo.
 echo 빌드 완료: dist\ScanStudioForCoolscan_v%APP_VERSION%.exe
