@@ -77,6 +77,8 @@ jobs:
           Write-Host "=== Building onefile EXE ==="
           python -m PyInstaller --onefile @commonArgs main.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import sys; from PyInstaller.archive.readers import CArchiveReader; toc = CArchiveReader(sys.argv[1]).toc; sys.exit(0 if any(k.replace(chr(92), '/').lower().endswith('/platforms/qwindows.dll') for k in toc) else 'Missing Qt Windows platform plugin (qwindows.dll) inside ' + sys.argv[1])" "dist/ScanStudioForCoolscan_v$ver.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Write-Host "=== Building onedir Portable ZIP ==="
           $portableRoot = "dist/portable"
@@ -85,6 +87,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $portableAppDir = "$portableRoot/ScanStudioForCoolscan_v$ver"
+          if (-not (Get-ChildItem -Path $portableAppDir -Recurse -Filter 'qwindows.dll' -File -ErrorAction SilentlyContinue)) {
+            throw "Missing Qt Windows platform plugin (qwindows.dll) inside $portableAppDir!"
+          }
           Copy-Item 'USER_MANUAL.html', 'LICENSE', 'NOTICE', 'THIRD_PARTY_LICENSES.md' -Destination $portableAppDir -Force
           $zipPath = "dist/ScanStudioForCoolscan_v${ver}_win64_portable.zip"
           Compress-Archive -Path $portableAppDir -DestinationPath $zipPath -Force
